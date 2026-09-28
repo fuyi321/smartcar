@@ -226,7 +226,7 @@ void Search()
 static int search_cross_lower(const int *edge, int count, int direction)
 {
     const int span = MAX(3, IMG_H / 32);
-    const int jump = MAX(8, IMG_W / 20);
+    const int jump = MAX(5, IMG_W / 32);
     for(int i = 1; i + span + 1 < count; i++)
     {
         int change = direction * (edge[i + span] - edge[i]);
@@ -250,7 +250,7 @@ static int search_cross_lower(const int *edge, int count, int direction)
 static int search_cross_upper(const int *edge, int count, int begin, int direction)
 {
     const int span = MAX(3, IMG_H / 32);
-    const int jump = MAX(8, IMG_W / 20);
+    const int jump = MAX(5, IMG_W / 32);
     for(int i = MAX(span, begin); i + 2 < count; i++)
     {
         int change = direction * (edge[i] - edge[i - span]);
@@ -272,7 +272,7 @@ static int search_interp(ImagePoint a, ImagePoint b, int x)
     }
     float t = (float)(x - a.x) / (float)(b.x - a.x);
     int y = (int)floorf(a.y + t * (b.y - a.y) + 0.5f);
-    return MAX(0, MIN(IMG_W - 1, y));
+    return y;
 }
 
 static bool search_save_crossroad(const int *row_l, const int *row_r, int row_num,
@@ -296,11 +296,13 @@ static bool search_save_crossroad(const int *row_l, const int *row_r, int row_nu
         {
             right = search_interp(right_low, right_up, line);
         }
+        int mid = (left + right) / 2;
+        left = MAX(0, MIN(IMG_W - 1, left));
+        right = MAX(0, MIN(IMG_W - 1, right));
         // Raster rounding can place a point one pixel outside the measured lane.
         for(int n = 0; n < 3 && left < right && !IS_WHITE(line, left); n++) left++;
         for(int n = 0; n < 3 && right > left && !IS_WHITE(line, right); n++) right--;
-        int mid = (left + right) / 2;
-        if(right - left < MAX(6, IMG_W / 20) ||
+        if(mid < 0 || mid >= IMG_W || right - left < MAX(6, IMG_W / 20) ||
            !IS_WHITE(line, left) || !IS_WHITE(line, right) || !IS_WHITE(line, mid))
         {
             if(line <= MAX(left_up.x, right_up.x)) return false;
@@ -359,11 +361,8 @@ static bool search_crossroad_mid(void)
     int first_up_r = search_cross_upper(smooth_r, count, 3, -1);
     bool inside_l = row_l[0] <= margin && first_up_l >= 0 && (lower_l < 0 || first_up_l < lower_l);
     bool inside_r = row_r[0] >= IMG_W - 1 - margin && first_up_r >= 0 && (lower_r < 0 || first_up_r < lower_r);
-    if((inside_l && inside_r) || (inside_l && lower_r < 0) || (inside_r && lower_l < 0))
-    {
-        if(inside_l) lower_l = -1;
-        if(inside_r) lower_r = -1;
-    }
+    if(inside_l && (inside_r || lower_r < 0 || lower_r < first_up_l)) lower_l = -1;
+    if(inside_r && (inside_l || lower_l < 0 || lower_l < first_up_r)) lower_r = -1;
     // A missing lower corner requires an actually clipped near boundary.
     if((lower_l < 0 && row_l[0] > margin) ||
        (lower_r < 0 && row_r[0] < IMG_W - 1 - margin))
@@ -480,13 +479,28 @@ static bool search_near_mid(void)
     }
 
     mid_point_num = 0;
-    int previous_mode = -1;
-    float mid_offset = 0;
+    static int modes[MAX_MID_POINT_NUM];
+    static bool valid_l[IMG_H], valid_r[IMG_H];
+    for(int side = 0; side < 2; side++)
+    {
+        bool *valid = side == 0 ? valid_l : valid_r;
+        for(int i = 0; i < row_num; i++)
+            valid[i] = side == 0 ? edge_l[i].y > 0 : edge_r[i].y < IMG_W - 1;
+        for(int i = 0; i < row_num; )
+        {
+            if(!valid[i]) { i++; continue; }
+            int begin = i;
+            while(i < row_num && valid[i]) i++;
+            // A one/two-row dark speck at the frame is not a recovered edge.
+            if(i - begin < 3 && begin > 0 && i < row_num)
+                for(int j = begin; j < i; j++) valid[j] = false;
+        }
+    }
     for(int i = 0; i < row_num && mid_point_num < MAX_MID_POINT_NUM; i++)
     {
         int line = edge_l[i].x;
-        bool left_valid = edge_l[i].y > 0;
-        bool right_valid = edge_r[i].y < IMG_W - 1;
+        bool left_valid = valid_l[i];
+        bool right_valid = valid_r[i];
         int mid = (edge_l[i].y + edge_r[i].y) / 2;
         if(!left_valid && !right_valid)
         {
@@ -506,8 +520,7 @@ static bool search_near_mid(void)
                 for(int k = 1; k <= 2; k++)
                 {
                     int j = i + direction * k;
-                    if(j < 0 || j >= row_num || (edge_l[j].y > 0) != left_valid ||
-                       (edge_r[j].y < IMG_W - 1) != right_valid)
+                    if(j < 0 || j >= row_num || valid_l[j] != left_valid || valid_r[j] != right_valid)
                     {
                         break;
                     }
@@ -525,15 +538,7 @@ static bool search_near_mid(void)
                 break;
             }
         }
-        // 在双边中点和单边估计之间切换时，逐行消除位置差，避免横向突跳。
         int mode = left_valid && right_valid ? 0 : (left_valid ? 1 : 2);
-        if(previous_mode >= 0 && mode != previous_mode && mid_point_num > 0)
-        {
-            mid_offset = mid_points[mid_point_num - 1].y - mid;
-        }
-        mid_offset *= 0.65f;
-        mid = (int)(mid + mid_offset + 0.5f);
-        previous_mode = mode;
         if(mid < 0 || mid >= IMG_W || !IS_WHITE(line, mid))
         {
             break;
@@ -556,8 +561,74 @@ static bool search_near_mid(void)
         if(!valid) { break; }
         mid_points[mid_point_num].x = line;
         mid_points[mid_point_num].y = mid;
+        modes[mid_point_num] = mode;
         mid_point_num++;
     }
+    // Smooth pixel noise, then bridge each mode switch on both sides. Limiting
+    // Hermite endpoint slopes avoids the reverse hook from a one-sided decay.
+    static float smooth[MAX_MID_POINT_NUM];
+    static int candidate[MAX_MID_POINT_NUM];
+    for(int i = 0; i < mid_point_num; i++)
+    {
+        float sum = 0;
+        int weights = 0;
+        for(int j = MAX(0, i - 2); j <= MIN(mid_point_num - 1, i + 2); j++)
+        {
+            if(modes[j] != modes[i]) continue;
+            int weight = 3 - abs(j - i);
+            sum += weight * mid_points[j].y;
+            weights += weight;
+        }
+        smooth[i] = sum / weights;
+    }
+    const int radius = 12;
+    for(int i = 1; i < mid_point_num; i++)
+    {
+        if(modes[i] == modes[i - 1]) continue;
+        int begin = MAX(0, i - radius), end = MIN(mid_point_num - 1, i + radius);
+        // Do not reach across another mode switch while fitting the tangents.
+        for(int j = i - 1; j > begin; j--)
+            if(modes[j] != modes[j - 1]) { begin = j; break; }
+        for(int j = i + 1; j < end; j++)
+            if(modes[j] != modes[j - 1]) { end = j - 1; break; }
+        if(end - begin < 4) continue;
+        float a = smooth[begin], b = smooth[end];
+        float span = (float)(end - begin), secant = (b - a) / span;
+        int fit = MIN(3, MIN(i - begin, end - i));
+        if(fit < 1) continue;
+        float slope_a = (smooth[begin + fit] - a) / fit;
+        float slope_b = (b - smooth[end - fit]) / fit;
+        if(slope_a * secant <= 0) slope_a = 0;
+        if(slope_b * secant <= 0) slope_b = 0;
+        float bound = 3 * fabsf(secant);
+        slope_a = MAX(-bound, MIN(bound, slope_a));
+        slope_b = MAX(-bound, MIN(bound, slope_b));
+        for(int j = begin; j <= end; j++)
+        {
+            float t = (j - begin) / span, t2 = t * t, t3 = t2 * t;
+            smooth[j] = (2*t3 - 3*t2 + 1)*a + (t3 - 2*t2 + t)*span*slope_a +
+                        (-2*t3 + 3*t2)*b + (t3 - t2)*span*slope_b;
+        }
+    }
+    bool smooth_valid = true;
+    for(int i = 0; i < mid_point_num && smooth_valid; i++)
+    {
+        candidate[i] = (int)floorf(smooth[i] + 0.5f);
+        int row = mid_points[i].x, col = candidate[i];
+        if(col < 0 || col >= IMG_W || !IS_WHITE(row, col)) { smooth_valid = false; break; }
+        if(i == 0) continue;
+        int previous = mid_points[i - 1].x;
+        int steps = MAX(1, 3 * MAX(row - previous, abs(col - candidate[i - 1])));
+        for(int j = 1; j <= steps; j++)
+        {
+            float t = (float)j / steps;
+            int x = (int)floorf(previous + t * (row - previous) + 0.5f);
+            int y = (int)floorf(candidate[i - 1] + t * (col - candidate[i - 1]) + 0.5f);
+            if(!IS_WHITE(x, y)) { smooth_valid = false; break; }
+        }
+    }
+    if(smooth_valid)
+        for(int i = 0; i < mid_point_num; i++) mid_points[i].y = candidate[i];
     return true; // 已检查缺边，结果可以为空；不能再退回边框平均值。
 }
 
