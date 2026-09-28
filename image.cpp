@@ -40,19 +40,6 @@ static cv::Mat g_overlay_frame; // 带算法标注的调试图
 #define MAX(a, b)           ((a) > (b) ? (a) : (b))
 #endif
 
-// ============ 斑马线识别相关变量 ============
-#define ZEBRA_JUMP_THRESHOLD    10      // 单行黑白跳变次数阈值
-#define ZEBRA_SCAN_START_LINE   5      // 起始扫描行
-#define ZEBRA_SCAN_END_LINE     55      // 结束扫描行
-#define ZEBRA_CONFIRM_LINES     2       // 连续多少行满足才确认
-#define ZEBRA_REPAIR_MARGIN     2       // 补线时上下各多补几行（过渡）
-
-uint8_t g_zebra_flag = 0;               // 1 = 检测到斑马线
-int     g_zebra_line  = 0;              // 首次检测到斑马线的行号
-int     g_zebra_top   = -1;             // 斑马线区域上边界（行号）
-int     g_zebra_bottom= -1;             // 斑马线区域下边界（行号）
-// ==============================================
-
 /**
  * @brief 图像处理初始化，清空上一轮的遗留变量
  */
@@ -64,7 +51,8 @@ static void variable_init(void)
 }
 
 static void search_curve_mid(void); // 弯道优化模块
-static void ZebraDetect(void);      // 斑马线识别模块（新增）
+static bool search_near_mid(void);  // 单边缺失时，按直道参考半宽补偿
+static bool search_near_valid = false;
 
 /**
  * @brief 图像处理主函数。
@@ -211,7 +199,7 @@ void Search()
     
     // TODO: 斑马线识别
     // 提示: 白块段数
-        ZebraDetect();
+
     // TODO: 十字路口识别及处理
     // 提示: 将边沿横坐标跳变大的点当作十字路口拐点，通过拐点来判定、处理十字路口
 
@@ -224,8 +212,130 @@ void Search()
         mid_points[i].x = edge_l[i].x;
         mid_points[i].y = (edge_l[i].y + edge_r[i].y) / 2;
     }
+    // 近弯单边补偿；远弯信息充分时，仍优先使用完整曲线。
+    search_near_valid = search_near_mid();
     // 弯道优化：近段按行、远段按列，在过渡区域拟合曲线。
     search_curve_mid();
+}
+
+/**
+ * @brief 单边缺失时，用对应行的参考半宽估计引导点。
+ * @note 参考图为 160x97，行号从底部向上；相机位置或 ROI 改变后必须重新标定。
+ */
+static bool search_near_mid(void)
+{
+    // -1 表示参考图该行被裁切，没有可靠半宽；不猜测、不向图像边框夹紧。
+    static const float half_width[97] = {
+        -1.0f, -1.0f, -1.0f, -1.0f, 69.0f, 68.0f, 68.0f, 67.0f, 67.0f, 66.5f,
+        66.0f, 65.0f, 64.5f, 64.0f, 63.5f, 63.0f, 62.5f, 61.5f, 61.5f, 60.5f,
+        59.5f, 59.5f, 58.5f, 58.0f, 57.5f, 57.0f, 56.5f, 56.0f, 55.0f, 54.5f,
+        54.0f, 53.0f, 52.5f, 52.0f, 51.5f, 50.5f, 50.0f, 49.5f, 48.5f, 48.5f,
+        47.5f, 47.0f, 46.5f, 46.0f, 45.0f, 44.5f, 44.0f, 43.0f, 42.5f, 42.5f,
+        41.0f, 40.5f, 40.0f, 39.5f, 38.5f, 38.5f, 37.5f, 36.5f, 36.5f, 35.5f,
+        35.0f, 34.5f, 33.5f, 33.0f, 32.0f, 32.0f, 31.0f, 30.0f, 30.0f, 29.5f,
+        28.0f, 28.0f, 27.0f, 26.5f, 26.0f, 25.0f, 24.5f, 24.0f, 23.5f, 22.5f,
+        22.0f, 22.0f, 20.5f, 20.0f, 19.5f, 18.5f, 18.5f, 17.5f, 17.0f, 16.5f,
+        15.5f, 15.0f, 14.5f, 14.5f, 13.5f, 12.5f, 13.0f
+    };
+    if(IMG_W != 160 || IMG_H != 97)
+    {
+        return false; // 不将该标定表直接用于其他尺寸或裁剪方式。
+    }
+    int row_num = MIN(IMG_H, MIN(edge_num_l, edge_num_r));
+    bool needed = false;
+    for(int i = 0; i < row_num; i++)
+    {
+        if(edge_l[i].y == 0 || edge_r[i].y == IMG_W - 1)
+        {
+            needed = true;
+            break;
+        }
+    }
+    if(!needed)
+    {
+        return false; // 双边完整时，原中线保持不变。
+    }
+
+    mid_point_num = 0;
+    int previous_mode = -1;
+    float mid_offset = 0;
+    for(int i = 0; i < row_num && mid_point_num < MAX_MID_POINT_NUM; i++)
+    {
+        int line = edge_l[i].x;
+        bool left_valid = edge_l[i].y > 0;
+        bool right_valid = edge_r[i].y < IMG_W - 1;
+        int mid = (edge_l[i].y + edge_r[i].y) / 2;
+        if(!left_valid && !right_valid)
+        {
+            break; // 两侧都没有真实边界，不能确定引导线。
+        }
+        if(!left_valid || !right_valid)
+        {
+            if(line < 0 || line >= 97 || half_width[line] < 0)
+            {
+                if(mid_point_num > 0) { break; }
+                continue; // 底部无参考值时，从第一条可标定行开始。
+            }
+            // 当前行所在缺边段至少连续三行；前后均检查，避免在段尾提前停止。
+            int cover_num = 1;
+            for(int direction = -1; direction <= 1; direction += 2)
+            {
+                for(int k = 1; k <= 2; k++)
+                {
+                    int j = i + direction * k;
+                    if(j < 0 || j >= row_num || (edge_l[j].y > 0) != left_valid ||
+                       (edge_r[j].y < IMG_W - 1) != right_valid)
+                    {
+                        break;
+                    }
+                    cover_num++;
+                }
+            }
+            if(cover_num < 3)
+            {
+                break;
+            }
+            float estimate = left_valid ? edge_l[i].y + half_width[line] : edge_r[i].y - half_width[line];
+            mid = (int)(estimate + 0.5f);
+            if(estimate < 0 || estimate > IMG_W - 1)
+            {
+                break;
+            }
+        }
+        // 在双边中点和单边估计之间切换时，逐行消除位置差，避免横向突跳。
+        int mode = left_valid && right_valid ? 0 : (left_valid ? 1 : 2);
+        if(previous_mode >= 0 && mode != previous_mode && mid_point_num > 0)
+        {
+            mid_offset = mid_points[mid_point_num - 1].y - mid;
+        }
+        mid_offset *= 0.65f;
+        mid = (int)(mid + mid_offset + 0.5f);
+        previous_mode = mode;
+        if(mid < 0 || mid >= IMG_W || !IS_WHITE(line, mid))
+        {
+            break;
+        }
+        // 检查相邻引导点的连接，不能从白色两点之间跨过黑区。
+        bool valid = true;
+        if(mid_point_num > 0)
+        {
+            int previous_x = mid_points[mid_point_num - 1].x;
+            int previous_y = mid_points[mid_point_num - 1].y;
+            int steps = 2 * MAX(abs(line - previous_x), abs(mid - previous_y));
+            for(int j = 1; j <= steps; j++)
+            {
+                float t = (float)j / steps;
+                int x = (int)(previous_x + t * (line - previous_x) + 0.5f);
+                int y = (int)(previous_y + t * (mid - previous_y) + 0.5f);
+                if(!IS_WHITE(x, y)) { valid = false; break; }
+            }
+        }
+        if(!valid) { break; }
+        mid_points[mid_point_num].x = line;
+        mid_points[mid_point_num].y = mid;
+        mid_point_num++;
+    }
+    return true; // 已检查缺边，结果可以为空；不能再退回边框平均值。
 }
 
 // 搜线内部仍沿用原坐标：x 为从下向上的行号，y 为从左向右的列号。
@@ -784,6 +894,10 @@ static void search_curve_mid(void)
         }
     }
 
+    if(!curve_valid && search_near_valid)
+    {
+        return; // 远弯证据不足时，保留单边补偿结果和原始边界。
+    }
     search_save_mid(points, point_num);
 
     // 中线已经保存，复用暂存数组输出真实边界；按容量抽取后仍保留远端。
@@ -819,148 +933,6 @@ static void search_curve_mid(void)
     }
 }
 
-static void ZebraDetect(void)
-{
-    g_zebra_flag   = 0;
-    g_zebra_line   = 0;
-    g_zebra_top    = -1;
-    g_zebra_bottom = -1;
-
-    // ---- 1. 扫描全范围，记录每行是否斑马线行 ----
-    static uint8_t zebra_line_flag[IMG_H];
-    memset(zebra_line_flag, 0, sizeof(zebra_line_flag));
-
-    int confirm_cnt = 0;
-    int confirmed = 0;
-
-    for(int line = ZEBRA_SCAN_START_LINE;
-        line < ZEBRA_SCAN_END_LINE && line < IMG_H;
-        line++)
-    {
-        int jump_cnt = 0;
-        for(int i = 0; i < IMG_W - 1; i++)
-        {
-            if(IS_WHITE(line, i) != IS_WHITE(line, i + 1))
-                jump_cnt++;
-        }
-
-        if(jump_cnt > ZEBRA_JUMP_THRESHOLD)
-        {
-            zebra_line_flag[line] = 1;
-            if(g_zebra_top < 0) g_zebra_top = line;
-            g_zebra_bottom = line;
-
-            confirm_cnt++;
-            if(!confirmed && confirm_cnt >= ZEBRA_CONFIRM_LINES)
-            {
-                confirmed = 1;
-                g_zebra_flag = 1;
-                g_zebra_line = g_zebra_top;
-            }
-        }
-        else
-        {
-            confirm_cnt = 0;
-        }
-    }
-
-    if(!g_zebra_flag) return;
-
-    // ---- 2. 找斑马线下方/上方最近有效行 ----
-    int below_line = g_zebra_bottom + 1;
-    while(below_line < IMG_H)
-    {
-        bool fl = false, fr = false;
-        for(int k = 0; k < edge_num_l; k++) if(edge_l[k].x == below_line) { fl = true; break; }
-        for(int k = 0; k < edge_num_r; k++) if(edge_r[k].x == below_line) { fr = true; break; }
-        if(fl && fr) break;
-        below_line++;
-    }
-
-    int above_line = g_zebra_top - 1;
-    while(above_line >= 0)
-    {
-        bool fl = false, fr = false;
-        for(int k = 0; k < edge_num_l; k++) if(edge_l[k].x == above_line) { fl = true; break; }
-        for(int k = 0; k < edge_num_r; k++) if(edge_r[k].x == above_line) { fr = true; break; }
-        if(fl && fr) break;
-        above_line--;
-    }
-
-    if(below_line >= IMG_H || above_line < 0) return;
-
-    // ---- 3. 取上下边沿值 ----
-    int below_l = 0, below_r = IMG_W - 1;
-    int above_l = 0, above_r = IMG_W - 1;
-    for(int k = 0; k < edge_num_l; k++)
-    {
-        if(edge_l[k].x == below_line) below_l = edge_l[k].y;
-        if(edge_l[k].x == above_line) above_l = edge_l[k].y;
-    }
-    for(int k = 0; k < edge_num_r; k++)
-    {
-        if(edge_r[k].x == below_line) below_r = edge_r[k].y;
-        if(edge_r[k].x == above_line) above_r = edge_r[k].y;
-    }
-
-    // ---- 4. 补线：斑马线区域每一行都要有 edge 数据 ----
-    // 关键：不是只补 edge 数组里已有的行，而是补整个 [top, bottom] 范围
-    //       包括那些因为搜线断裂而缺失的行
-    for(int line = g_zebra_top; line <= g_zebra_bottom; line++)
-    {
-        float t = (float)(line - below_line) / (float)(above_line - below_line);
-        int new_l = (int)(below_l + t * (above_l - below_l) + 0.5f);
-        int new_r = (int)(below_r + t * (above_r - below_r) + 0.5f);
-
-        new_l = MAX(0, MIN(IMG_W - 1, new_l));
-        new_r = MAX(0, MIN(IMG_W - 1, new_r));
-        if(new_l >= new_r) continue;
-
-        // 在 edge_l 里查找 line 行，找到就覆盖，找不到就插入
-        bool found_l = false, found_r = false;
-        for(int k = 0; k < edge_num_l; k++)
-        {
-            if(edge_l[k].x == line) { edge_l[k].y = new_l; found_l = true; break; }
-        }
-        for(int k = 0; k < edge_num_r; k++)
-        {
-            if(edge_r[k].x == line) { edge_r[k].y = new_r; found_r = true; break; }
-        }
-
-        // 找不到 → 说明搜线在这里断了，需要补一个点进来
-        if(!found_l && edge_num_l < MAX_EDGE_POINT_NUM)
-        {
-            // 按 x 顺序插入（保持 edge_l 按行号递增）
-            int insert_pos = edge_num_l;
-            for(int k = 0; k < edge_num_l; k++)
-            {
-                if(edge_l[k].x > line) { insert_pos = k; break; }
-            }
-            for(int k = edge_num_l; k > insert_pos; k--)
-            {
-                edge_l[k] = edge_l[k-1];
-            }
-            edge_l[insert_pos].x = line;
-            edge_l[insert_pos].y = new_l;
-            edge_num_l++;
-        }
-        if(!found_r && edge_num_r < MAX_EDGE_POINT_NUM)
-        {
-            int insert_pos = edge_num_r;
-            for(int k = 0; k < edge_num_r; k++)
-            {
-                if(edge_r[k].x > line) { insert_pos = k; break; }
-            }
-            for(int k = edge_num_r; k > insert_pos; k--)
-            {
-                edge_r[k] = edge_r[k-1];
-            }
-            edge_r[insert_pos].x = line;
-            edge_r[insert_pos].y = new_r;
-            edge_num_r++;
-        }
-    }
-}
 
 /**
  * @brief 根据 Search() 求出的 mid_points 计算转向控制中心
@@ -1049,12 +1021,7 @@ void Image_DrawOverlay(void)
             cv::circle(display, cv::Point(px, py), 1, blue, -1);
         }
     }
-    //斑马线提示
-    if(g_zebra_flag)
-{
-    cv::putText(display, "ZEBRA", cv::Point(5, 40),
-                cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 255), 1);
-}
+
     g_overlay_frame = display;
 }
 
@@ -1079,11 +1046,6 @@ int Image_Init(void)
         return -1;
     }
     turning_center = IMAGE_CENTER_X;
-    
-    g_zebra_flag = 0;   // 新增
-    g_zebra_line = 0;   // 新增
-     g_zebra_top = -1;
-    g_zebra_bottom = -1;
     return 0;
 }
 
