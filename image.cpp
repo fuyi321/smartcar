@@ -643,16 +643,20 @@ static void search_curve_mid(void)
         }
     }
 
-    // 远段逐列搜索上下真实边界。这里 x 向上，所以 start 为下边界，end 为上边界。
+    // 远段逐列搜索上下边界。这里 x 向上，所以 start 为下边界，end 为上边界。
+    // 当远端弯道被画面边缘裁掉时，参考车端补线思路，用转折处宽度虚拟缺失边界。
     static int column_start[IMG_W], column_end[IMG_W], column_y[IMG_W];
+    static uint8_t column_virtual[IMG_W];
     int column_num = 0;
     if(turn_line >= 0)
     {
         int corner_y = turn_direction > 0 ? smooth_r[turn_line] : smooth_l[turn_line];
+        int bend_width = MIN(IMG_H - 1, MAX(column_width_min, row_r[turn_line] - row_l[turn_line] + 1));
         for(int y = corner_y + turn_direction * window; y >= 0 && y < IMG_W; y += turn_direction)
         {
             int best_start = -1;
             int best_end = -1;
+            uint8_t best_virtual = 0;
             int best_distance = 2 * IMG_H + 1;
             for(int x = 0; x < IMG_H; )
             {
@@ -665,7 +669,19 @@ static void search_curve_mid(void)
                 do { x++; } while(x < IMG_H && search_img[x][y]);
                 int end = x - 1;
                 int width = end - start + 1;
-                if(start == 0 || end == IMG_H - 1 || width < column_width_min || start < turn_line - window)
+                uint8_t is_virtual = 0;
+                if(start == 0 && end > start)
+                {
+                    start = MAX(0, end - bend_width + 1);
+                    is_virtual = 1;
+                }
+                else if(end == IMG_H - 1 && end > start)
+                {
+                    end = MIN(IMG_H - 1, start + bend_width - 1);
+                    is_virtual = 1;
+                }
+                width = end - start + 1;
+                if(width < column_width_min || start < turn_line - window)
                 {
                     continue;
                 }
@@ -683,6 +699,7 @@ static void search_curve_mid(void)
                     best_distance = distance;
                     best_start = start;
                     best_end = end;
+                    best_virtual = is_virtual;
                 }
             }
             if(best_start < 0)
@@ -696,7 +713,8 @@ static void search_curve_mid(void)
             }
             column_start[column_num] = best_start;
             column_end[column_num] = best_end;
-            column_y[column_num++] = y;
+            column_y[column_num] = y;
+            column_virtual[column_num++] = best_virtual;
         }
         // 至少连续若干列，且整体横向位移大于纵向位移，才确认远段。
         if(column_num < column_min || abs(column_start[column_num - 1] + column_end[column_num - 1] -
@@ -765,6 +783,7 @@ static void search_curve_mid(void)
     }
 
     bool curve_valid = false;
+    bool fallback_valid = false;
     if(column_num >= column_min && point_num >= window + 1)
     {
         SearchPoint p[4];
@@ -802,6 +821,15 @@ static void search_curve_mid(void)
         float a = distance / 3;
         float b = distance / 3;
         float end_clearance = MIN(p[3].x - column_start[column_join], column_end[column_join] - p[3].x);
+        bool curve_from_virtual = false;
+        for(int i = column_join; i < column_num; i++)
+        {
+            if(column_virtual[i])
+            {
+                curve_from_virtual = true;
+                break;
+            }
+        }
         curve_valid = distance > 1 && dx > 0 && dy * turn_direction > 0 && end_clearance >= 2.0f;
 
         // 扁弯中，固定用弦长的 1/3 作初值可能使法向截线伸出画面。
@@ -947,9 +975,37 @@ static void search_curve_mid(void)
         {
             point_num = near_num; // 验证失败，仅输出已确认的近段。
         }
+        else if(curve_from_virtual)
+        {
+            fallback_valid = true; // 使用了补出来的远端边界，不当作完整真实曲线。
+            curve_valid = false;
+        }
     }
 
-    if(!curve_valid && search_near_valid)
+    if(!curve_valid && column_num >= column_min && point_num > 0)
+    {
+        int start = column_join >= 0 ? column_join : 0;
+        int before_fallback = point_num;
+        for(int i = start; i < column_num && point_num < 5 * (IMG_H + IMG_W) + 4; i++)
+        {
+            int width = column_end[i] - column_start[i] + 1;
+            if(width < column_width_min)
+            {
+                break;
+            }
+            SearchPoint point = search_column_mid(column_start, column_end, column_y, column_num, i, column_width_min);
+            float clearance = MIN(point.x - column_start[i], column_end[i] - point.x);
+            if(clearance < 2.0f || !search_white(point.x, point.y) ||
+               !search_segment(points[point_num - 1], point))
+            {
+                break;
+            }
+            points[point_num++] = point;
+        }
+        fallback_valid = point_num > before_fallback;
+    }
+
+    if(!curve_valid && !fallback_valid && search_near_valid)
     {
         return; // 远弯证据不足时，保留单边补偿结果和原始边界。
     }
@@ -968,7 +1024,7 @@ static void search_curve_mid(void)
                 points[point_num++].y = (float)y;
             }
         }
-        if(curve_valid)
+        if(curve_valid || fallback_valid)
         {
             for(int i = 0; i < column_num; i++)
             {
