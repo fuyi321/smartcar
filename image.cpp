@@ -530,6 +530,34 @@ static void search_save_mid(const SearchPoint *points, int point_num)
     }
 }
 
+static SearchPoint search_column_mid(const int *column_start, const int *column_end,
+                                     const int *column_y, int column_num,
+                                     int index, int min_width)
+{
+    float sum = 0;
+    float weight_sum = 0;
+    for(int offset = -2; offset <= 2; offset++)
+    {
+        int current = index + offset;
+        if(current < 0 || current >= column_num)
+        {
+            continue;
+        }
+        int width = column_end[current] - column_start[current] + 1;
+        if(width < min_width)
+        {
+            continue;
+        }
+        float weight = offset == 0 ? 4.0f : (abs(offset) == 1 ? 2.0f : 1.0f);
+        sum += weight * (column_start[current] + column_end[current]) / 2.0f;
+        weight_sum += weight;
+    }
+    SearchPoint point;
+    point.x = weight_sum > 0 ? sum / weight_sum : (column_start[index] + column_end[index]) / 2.0f;
+    point.y = (float)column_y[index];
+    return point;
+}
+
 /**
  * @brief 弯道优化模块，读取原搜线结果，只更新边界点和中线点。
  */
@@ -560,6 +588,7 @@ static void search_curve_mid(void)
     const int turn_window = 3 * window;
     const int turn_change = MAX(2, IMG_W / 80);
     const int column_min = MAX(5, IMG_W / 25);
+    const int column_width_min = MAX(5, IMG_H / 20);
     int turn_line = -1;
     int turn_direction = 0; // 1 为右弯，-1 为左弯
     for(int i = turn_window; i + turn_window < row_num; i++)
@@ -635,7 +664,8 @@ static void search_curve_mid(void)
                 int start = x;
                 do { x++; } while(x < IMG_H && search_img[x][y]);
                 int end = x - 1;
-                if(start == 0 || end == IMG_H - 1 || end - start < 2 || start < turn_line - window)
+                int width = end - start + 1;
+                if(start == 0 || end == IMG_H - 1 || width < column_width_min || start < turn_line - window)
                 {
                     continue;
                 }
@@ -696,23 +726,42 @@ static void search_curve_mid(void)
     static SearchPoint points[5 * (IMG_H + IMG_W) + 4];
     int point_num = 0;
     int near_line = turn_line >= 0 ? MAX(0, turn_line - 2 * window) : row_num - 1;
-    for(int i = 0; i <= near_line; i++)
+    if(search_near_valid)
     {
-        // 单边被图像裁掉时，不用图像边框代替赛道边界求中点。
-        if(row_l[i] == 0 || row_r[i] == IMG_W - 1)
+        for(int i = 0; i < mid_point_num && mid_points[i].x <= near_line; i++)
         {
-            if(point_num > 0)
+            SearchPoint point = {(float)mid_points[i].x, (float)mid_points[i].y};
+            if(!search_white(point.x, point.y))
             {
                 break;
             }
-            continue;
+            if(point_num > 0 && !search_segment(points[point_num - 1], point))
+            {
+                break;
+            }
+            points[point_num++] = point;
         }
-        SearchPoint point = {(float)i, (row_l[i] + row_r[i]) / 2.0f};
-        if(point_num > 0 && !search_segment(points[point_num - 1], point))
+    }
+    else
+    {
+        for(int i = 0; i <= near_line; i++)
         {
-            break;
+            // 单边被图像裁掉时，不用图像边框代替赛道边界求中点。
+            if(row_l[i] == 0 || row_r[i] == IMG_W - 1)
+            {
+                if(point_num > 0)
+                {
+                    break;
+                }
+                continue;
+            }
+            SearchPoint point = {(float)i, (row_l[i] + row_r[i]) / 2.0f};
+            if(point_num > 0 && !search_segment(points[point_num - 1], point))
+            {
+                break;
+            }
+            points[point_num++] = point;
         }
-        points[point_num++] = point;
     }
 
     bool curve_valid = false;
@@ -720,8 +769,7 @@ static void search_curve_mid(void)
     {
         SearchPoint p[4];
         p[0] = points[point_num - 1];
-        p[3].x = (column_start[column_join] + column_end[column_join]) / 2.0f;
-        p[3].y = (float)column_y[column_join];
+        p[3] = search_column_mid(column_start, column_end, column_y, column_num, column_join, column_width_min);
         // 对一小段中点做线性拟合，估计首尾方向，避免使用两个噪声点。
         float slope = 0;
         float denominator = 0;
@@ -753,7 +801,8 @@ static void search_curve_mid(void)
         float distance = sqrtf(dx * dx + dy * dy);
         float a = distance / 3;
         float b = distance / 3;
-        curve_valid = distance > 1 && dx > 0 && dy * turn_direction > 0;
+        float end_clearance = MIN(p[3].x - column_start[column_join], column_end[column_join] - p[3].x);
+        curve_valid = distance > 1 && dx > 0 && dy * turn_direction > 0 && end_clearance >= 2.0f;
 
         // 扁弯中，固定用弦长的 1/3 作初值可能使法向截线伸出画面。
         // 先在少量候选长度中选取有真实两侧边界支持、居中误差较小的一组。
@@ -880,10 +929,16 @@ static void search_curve_mid(void)
         }
         for(int i = column_join + 1; i < column_num && curve_valid; i++)
         {
-            SearchPoint point = {(column_start[i] + column_end[i]) / 2.0f, (float)column_y[i]};
-            if(!search_segment(points[point_num - 1], point))
+            int width = column_end[i] - column_start[i] + 1;
+            if(width < column_width_min)
             {
-                curve_valid = false;
+                break;
+            }
+            SearchPoint point = search_column_mid(column_start, column_end, column_y, column_num, i, column_width_min);
+            float clearance = MIN(point.x - column_start[i], column_end[i] - point.x);
+            if(clearance < 2.0f || !search_white(point.x, point.y) ||
+               !search_segment(points[point_num - 1], point))
+            {
                 break;
             }
             points[point_num++] = point;
