@@ -9,7 +9,7 @@
 uint8_t g_VideoImageData[MAX_VIDEO_LINE][MAX_VIDEO_POINT]; // 灰度图像数组
 uint8_t binary_threshold = 130; // OTSU 阈值
 
-int a;
+
 int edge_num_l = 0; // 左边沿点数
 ImagePoint edge_l[MAX_EDGE_POINT_NUM]; // 左边沿点数组
 int edge_num_r = 0; // 右边沿点数
@@ -40,6 +40,16 @@ static cv::Mat g_overlay_frame; // 带算法标注的调试图
 #define MAX(a, b)           ((a) > (b) ? (a) : (b))
 #endif
 
+// ============ 斑马线识别相关变量 ============
+#define ZEBRA_JUMP_THRESHOLD    10      // 单行黑白跳变次数阈值（对应第一份代码 j > 10）
+#define ZEBRA_SCAN_START_LINE   5       // 起始扫描行（避开底部噪声）
+#define ZEBRA_SCAN_END_LINE     55      // 结束扫描行（对应第一份代码 30~55，这里放宽）
+#define ZEBRA_CONFIRM_LINES     2       // 连续多少行满足才确认（第一份代码是单行命中即确认）
+
+uint8_t g_zebra_flag = 0;               // 1 = 检测到斑马线
+int     g_zebra_line  = 0;              // 首次检测到斑马线的行号
+// ==============================================
+
 /**
  * @brief 图像处理初始化，清空上一轮的遗留变量
  */
@@ -51,6 +61,7 @@ static void variable_init(void)
 }
 
 static void search_curve_mid(void); // 弯道优化模块
+static void ZebraDetect(void);      // 斑马线识别模块（新增）
 
 /**
  * @brief 图像处理主函数。
@@ -197,7 +208,7 @@ void Search()
     
     // TODO: 斑马线识别
     // 提示: 白块段数
-
+        ZebraDetect();
     // TODO: 十字路口识别及处理
     // 提示: 将边沿横坐标跳变大的点当作十字路口拐点，通过拐点来判定、处理十字路口
 
@@ -805,6 +816,62 @@ static void search_curve_mid(void)
     }
 }
 
+/**
+ * @brief 斑马线识别（移植自第一份代码 Barn_test_in 思路）
+ * @note  核心判据：一行内黑白跳变次数 > ZEBRA_JUMP_THRESHOLD
+ *        对应第一份代码：
+ *          for (Ysite = 30; Ysite < 55; Ysite++) {
+ *            j = 0;
+ *            for (Xsite = LeftBorder; Xsite < RightBorder; Xsite++)
+ *              if (Pixle[Ysite][Xsite] != Pixle[Ysite][Xsite+1]) j++;
+ *            if (j > 10) { ImageStatus.Road_type = Barn_in; break; }
+ *          }
+ */
+static void ZebraDetect(void)
+{
+    g_zebra_flag = 0;
+    g_zebra_line = 0;
+
+    int confirm_cnt = 0;
+
+    // 扫描图像中下部（对应第一份代码 30~55 行，这里放宽到 5~55）
+    for(int line = ZEBRA_SCAN_START_LINE;
+        line < ZEBRA_SCAN_END_LINE && line < IMG_H;
+        line++)
+    {
+        int jump_cnt = 0;   // 本行黑白跳变次数
+
+        // 统计本行黑白跳变（对应第一份代码的 j++）
+        for(int i = 0; i < IMG_W - 1; i++)
+        {
+            if(IS_WHITE(line, i) != IS_WHITE(line, i + 1))
+            {
+                jump_cnt++;
+            }
+        }
+
+        // 跳变次数超过阈值 → 本行疑似斑马线
+        if(jump_cnt > ZEBRA_JUMP_THRESHOLD)
+        {
+            confirm_cnt++;
+            if(g_zebra_line == 0)
+            {
+                g_zebra_line = line;   // 记录首次命中的行号
+            }
+
+            // 连续 N 行满足 → 确认斑马线
+            if(confirm_cnt >= ZEBRA_CONFIRM_LINES)
+            {
+                g_zebra_flag = 1;
+                return;
+            }
+        }
+        else
+        {
+            confirm_cnt = 0;   // 中断则清零
+        }
+    }
+}
 
 /**
  * @brief 根据 Search() 求出的 mid_points 计算转向控制中心
@@ -893,7 +960,12 @@ void Image_DrawOverlay(void)
             cv::circle(display, cv::Point(px, py), 1, blue, -1);
         }
     }
-
+    //斑马线提示
+    if(g_zebra_flag)
+{
+    cv::putText(display, "ZEBRA", cv::Point(5, 40),
+                cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 255), 1);
+}
     g_overlay_frame = display;
 }
 
@@ -918,6 +990,8 @@ int Image_Init(void)
         return -1;
     }
     turning_center = IMAGE_CENTER_X;
+    g_zebra_flag = 0;   // 新增
+    g_zebra_line = 0;   // 新增
     return 0;
 }
 
