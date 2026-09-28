@@ -51,7 +51,7 @@ static void variable_init(void)
 }
 
 static void search_curve_mid(void); // 弯道优化模块
-static bool search_near_mid(void);  // 单边缺失时，用可靠中线趋势连续预测
+static bool search_near_mid(void);  // 单边缺失时，按直道参考半宽补偿
 static bool search_crossroad_mid(void); // 十字路口补线模块
 static int search_median(int a, int b, int c);
 static bool search_near_valid = false;
@@ -222,31 +222,44 @@ void Search()
     search_curve_mid();
 }
 
-static int search_transition(const int *values, int count, int begin, int end,
-                             int direction, int min_change, int window)
+// Find the start of an outward jump, before the horizontal cross arm.
+static int search_cross_lower(const int *edge, int count, int direction)
 {
-    begin = MAX(1, begin);
-    end = MIN(count - 1, end);
-    for(int i = begin; i <= end; i++)
+    const int span = MAX(3, IMG_H / 32);
+    const int jump = MAX(8, IMG_W / 20);
+    for(int i = 1; i + span + 1 < count; i++)
     {
-        int before = values[MAX(0, i - window)];
-        int after = values[MIN(count - 1, i + window)];
-        if(direction * (after - before) < min_change)
+        int change = direction * (edge[i + span] - edge[i]);
+        if(change < jump || direction * (edge[i + 1] - edge[i]) < 3)
         {
             continue;
         }
-        int best = i;
-        int best_score = 0;
-        for(int j = MAX(1, i - window); j <= MIN(count - 1, i + window); j++)
+        int before = MAX(0, i - span - 2);
+        if(abs(edge[i] - edge[before]) > 2 * (i - before)) continue;
+        // Reject isolated dark/bright pixels that immediately reverse the jump.
+        if(direction * (edge[i + span + 1] - edge[i]) < jump)
         {
-            int score = direction * (values[j] - values[j - 1]);
-            if(score > best_score)
-            {
-                best_score = score;
-                best = j;
-            }
+            continue;
         }
-        return best;
+        return i;
+    }
+    return -1;
+}
+
+// The upper corner is where the inward jump ends and the exit edge resumes.
+static int search_cross_upper(const int *edge, int count, int begin, int direction)
+{
+    const int span = MAX(3, IMG_H / 32);
+    const int jump = MAX(8, IMG_W / 20);
+    for(int i = MAX(span, begin); i + 2 < count; i++)
+    {
+        int change = direction * (edge[i] - edge[i - span]);
+        int next = direction * (edge[i + 2] - edge[i]);
+        if(change >= jump && next >= -2 && next <= 4 &&
+           abs(edge[i + 1] - edge[i]) <= 3)
+        {
+            return i;
+        }
     }
     return -1;
 }
@@ -258,216 +271,183 @@ static int search_interp(ImagePoint a, ImagePoint b, int x)
         return (a.y + b.y) / 2;
     }
     float t = (float)(x - a.x) / (float)(b.x - a.x);
-    int y = (int)(a.y + t * (b.y - a.y) + 0.5f);
+    int y = (int)floorf(a.y + t * (b.y - a.y) + 0.5f);
     return MAX(0, MIN(IMG_W - 1, y));
 }
 
-static int search_cross_boundary(int line, int y, int side)
+static bool search_save_crossroad(const int *row_l, const int *row_r, int row_num,
+                                  ImagePoint left_low, ImagePoint left_up,
+                                  ImagePoint right_low, ImagePoint right_up)
 {
-    y = MAX(0, MIN(IMG_W - 1, y));
-    if(IS_WHITE(line, y))
-    {
-        return y;
-    }
-    for(int offset = 1; offset <= MAX(3, IMG_W / 20); offset++)
-    {
-        int next = y + side * offset;
-        if(next >= 0 && next < IMG_W && IS_WHITE(line, next))
-        {
-            return next;
-        }
-    }
-    return y;
-}
-
-static bool search_save_crossroad(ImagePoint left_low, ImagePoint left_up,
-                                  ImagePoint right_low, ImagePoint right_up,
-                                  bool lower_corners_visible)
-{
-    int row_num = MIN(MIN(edge_num_l, edge_num_r), MIN(MAX_EDGE_POINT_NUM, MAX_MID_POINT_NUM));
     static ImagePoint new_l[MAX_EDGE_POINT_NUM];
     static ImagePoint new_r[MAX_EDGE_POINT_NUM];
     static ImagePoint new_mid[MAX_MID_POINT_NUM];
+    int limit = MIN(row_num, MIN(MAX_EDGE_POINT_NUM, MAX_MID_POINT_NUM));
     int new_num = 0;
-    int last_mid = -1;
-
-    for(int i = 0; i < row_num; i++)
+    for(int line = 0; line < limit; line++)
     {
-        int line = edge_l[i].x;
-        int left_y = edge_l[i].y;
-        int right_y = edge_r[i].y;
-        bool use_left = line >= left_low.x && line <= left_up.x;
-        bool use_right = line >= right_low.x && line <= right_up.x;
-
-        if(use_left)
+        int left = row_l[line];
+        int right = row_r[line];
+        if(line >= left_low.x && line <= left_up.x)
         {
-            left_y = search_interp(left_low, left_up, line);
+            left = search_interp(left_low, left_up, line);
         }
-        if(use_right)
+        if(line >= right_low.x && line <= right_up.x)
         {
-            right_y = search_interp(right_low, right_up, line);
+            right = search_interp(right_low, right_up, line);
         }
-        if(use_left || use_right)
+        // Raster rounding can place a point one pixel outside the measured lane.
+        for(int n = 0; n < 3 && left < right && !IS_WHITE(line, left); n++) left++;
+        for(int n = 0; n < 3 && right > left && !IS_WHITE(line, right); n++) right--;
+        int mid = (left + right) / 2;
+        if(right - left < MAX(6, IMG_W / 20) ||
+           !IS_WHITE(line, left) || !IS_WHITE(line, right) || !IS_WHITE(line, mid))
         {
-            if(!use_left)
-            {
-                left_y = search_interp(left_low, left_up, line);
-            }
-            if(!use_right)
-            {
-                right_y = search_interp(right_low, right_up, line);
-            }
-            left_y = search_cross_boundary(line, left_y, 1);
-            right_y = search_cross_boundary(line, right_y, -1);
+            if(line <= MAX(left_up.x, right_up.x)) return false;
+            break;
         }
-
-        if(right_y - left_y < MAX(6, IMG_W / 18))
+        // Do not follow a second branch or a distant island after the exit.
+        if(line > MAX(left_up.x, right_up.x) && new_num > 0 &&
+           (abs(left - new_l[new_num - 1].y) > 3 ||
+            abs(right - new_r[new_num - 1].y) > 3))
         {
             break;
         }
-        int mid = (left_y + right_y) / 2;
-        if(mid < 0 || mid >= IMG_W || !IS_WHITE(line, mid))
-        {
-            if(use_left || use_right)
-            {
-                break;
-            }
-            continue;
-        }
-        if(!lower_corners_visible && line > MAX(left_up.x, right_up.x) && last_mid >= 0 &&
-           abs(mid - last_mid) > MAX(8, IMG_W / 12))
-        {
-            break;
-        }
-        new_l[new_num].x = line;
-        new_l[new_num].y = left_y;
-        new_r[new_num].x = line;
-        new_r[new_num].y = right_y;
-        new_mid[new_num].x = line;
+        new_l[new_num].x = new_r[new_num].x = new_mid[new_num].x = line;
+        new_l[new_num].y = left;
+        new_r[new_num].y = right;
         new_mid[new_num].y = mid;
-        last_mid = mid;
         new_num++;
     }
-
-    if(new_num < MAX(8, IMG_H / 8))
-    {
-        return false;
-    }
+    if(new_num < MIN(MAX_MID_POINT_NUM, MAX(8, IMG_H / 8))) return false;
     for(int i = 0; i < new_num; i++)
     {
         edge_l[i] = new_l[i];
         edge_r[i] = new_r[i];
         mid_points[i] = new_mid[i];
     }
-    edge_num_l = new_num;
-    edge_num_r = new_num;
-    mid_point_num = new_num;
+    edge_num_l = edge_num_r = mid_point_num = new_num;
     return true;
 }
 
 /**
- * @brief 十字路口补线。
- *
- * 行号 x 从车身近处向远处递增；列号 y 从左到右递增。
+ * @brief Connect independently measured corners; extrapolate a missing lower
+ * corner using the same side's exit tangent. Rows increase away from the car.
  */
 static bool search_crossroad_mid(void)
 {
-    int row_num = MIN(edge_num_l, edge_num_r);
-    if(row_num < MAX(12, IMG_H / 6))
-    {
-        return false;
-    }
-
+    int count = MIN(IMG_H, MIN(edge_num_l, edge_num_r));
+    if(count < 12) return false;
     static int row_l[IMG_H], row_r[IMG_H], smooth_l[IMG_H], smooth_r[IMG_H];
-    for(int i = 0; i < row_num; i++)
+    for(int i = 0; i < count; i++)
     {
         row_l[i] = edge_l[i].y;
         row_r[i] = edge_r[i].y;
     }
-    for(int i = 0; i < row_num; i++)
+    for(int i = 0; i < count; i++)
     {
-        int before = MAX(0, i - 1);
-        int after = MIN(row_num - 1, i + 1);
-        smooth_l[i] = search_median(row_l[before], row_l[i], row_l[after]);
-        smooth_r[i] = search_median(row_r[before], row_r[i], row_r[after]);
+        int a = MAX(0, i - 1), b = MIN(count - 1, i + 1);
+        smooth_l[i] = search_median(row_l[a], row_l[i], row_l[b]);
+        smooth_r[i] = search_median(row_r[a], row_r[i], row_r[b]);
+    }
+    int lower_l = search_cross_lower(smooth_l, count, -1);
+    int lower_r = search_cross_lower(smooth_r, count, 1);
+    const int margin = MAX(2, IMG_W / 80);
+    // When starting inside one crossing, a later widening belongs to the next
+    // feature. It cannot supply a lower corner for the crossing under the car.
+    int first_up_l = search_cross_upper(smooth_l, count, 3, 1);
+    int first_up_r = search_cross_upper(smooth_r, count, 3, -1);
+    bool inside_l = row_l[0] <= margin && first_up_l >= 0 && (lower_l < 0 || first_up_l < lower_l);
+    bool inside_r = row_r[0] >= IMG_W - 1 - margin && first_up_r >= 0 && (lower_r < 0 || first_up_r < lower_r);
+    if((inside_l && inside_r) || (inside_l && lower_r < 0) || (inside_r && lower_l < 0))
+    {
+        if(inside_l) lower_l = -1;
+        if(inside_r) lower_r = -1;
+    }
+    // A missing lower corner requires an actually clipped near boundary.
+    if((lower_l < 0 && row_l[0] > margin) ||
+       (lower_r < 0 && row_r[0] < IMG_W - 1 - margin))
+    {
+        return false;
+    }
+    if(lower_l >= 0 && lower_r >= 0 && abs(lower_l - lower_r) > IMG_H / 5)
+    {
+        return false;
     }
 
-    const int window = MAX(3, IMG_H / 28);
-    const int corner_gap = MAX(5, IMG_H / 14);
-    const int jump = MAX(8, IMG_W / 12);
-    const int frame_margin = MAX(3, IMG_W / 32);
-    const int pair_gap = 3 * window;
-    int search_end = row_num - 1 - window;
-
-    int left_low_index = search_transition(smooth_l, row_num, window, search_end, -1, jump, window);
-    int right_low_index = search_transition(smooth_r, row_num, window, search_end, 1, jump, window);
-    if(left_low_index >= 0 && right_low_index >= 0 &&
-       abs(left_low_index - right_low_index) <= pair_gap)
+    int near_line = lower_l < 0 ? lower_r : (lower_r < 0 ? lower_l : MIN(lower_l, lower_r));
+    near_line = MAX(0, near_line);
+    float center = (row_l[near_line] + row_r[near_line]) * 0.5f;
+    float slope = 0.0f;
+    int base = MAX(0, near_line - MAX(6, IMG_H / 10));
+    if(near_line > base && lower_l >= 0 && lower_r >= 0)
     {
-        int upper_begin = MAX(left_low_index, right_low_index) + corner_gap;
-        int left_up_index = search_transition(smooth_l, row_num, upper_begin, search_end, 1, jump, window);
-        int right_up_index = search_transition(smooth_r, row_num, upper_begin, search_end, -1, jump, window);
-        if(left_up_index >= 0 && right_up_index >= 0 &&
-           abs(left_up_index - right_up_index) <= pair_gap)
+        slope = ((row_l[near_line] + row_r[near_line]) -
+                 (row_l[base] + row_r[base])) * 0.5f / (near_line - base);
+    }
+    // Hold the incoming heading across the wide white band. Its midpoint is
+    // not a lane center and must not select a different white block above it.
+    int tracked = near_line;
+    for(int line = near_line; line < IMG_H; line++)
+    {
+        int seed = (int)floorf(center + slope * (line - near_line) + 0.5f);
+        if(seed < 0 || seed >= IMG_W || !IS_WHITE(line, seed)) break;
+        int left = seed, right = seed;
+        while(left > 0 && IS_WHITE(line, left - 1)) left--;
+        while(right + 1 < IMG_W && IS_WHITE(line, right + 1)) right++;
+        row_l[line] = left;
+        row_r[line] = right;
+        tracked = line + 1;
+    }
+    count = tracked;
+    for(int i = 0; i < count; i++)
+    {
+        int a = MAX(0, i - 1), b = MIN(count - 1, i + 1);
+        smooth_l[i] = search_median(row_l[a], row_l[i], row_l[b]);
+        smooth_r[i] = search_median(row_r[a], row_r[i], row_r[b]);
+    }
+    int upper_l = search_cross_upper(smooth_l, count, MAX(0, lower_l) + 3, 1);
+    int upper_r = search_cross_upper(smooth_r, count, MAX(0, lower_r) + 3, -1);
+    if(upper_l < 0 || upper_r < 0 || abs(upper_l - upper_r) > IMG_H / 5)
+    {
+        return false;
+    }
+    // Both sides must open out across an overlapping cross arm.
+    if(MAX(lower_l, lower_r) + 2 >= MIN(upper_l, upper_r)) return false;
+    ImagePoint low_l, low_r, up_l, up_r;
+    up_l.x = upper_l; up_l.y = row_l[upper_l];
+    up_r.x = upper_r; up_r.y = row_r[upper_r];
+    for(int side = 0; side < 2; side++)
+    {
+        const int *row = side == 0 ? row_l : row_r;
+        int lower = side == 0 ? lower_l : lower_r;
+        int upper = side == 0 ? upper_l : upper_r;
+        ImagePoint &low = side == 0 ? low_l : low_r;
+        if(lower >= 0)
         {
-            int low_line = MAX(left_low_index, right_low_index);
-            int up_line = MIN(left_up_index, right_up_index);
-            int near_width = row_r[MAX(0, low_line - window)] - row_l[MAX(0, low_line - window)] + 1;
-            int wide_line = MIN(row_num - 1, low_line + window);
-            int wide_width = row_r[wide_line] - row_l[wide_line] + 1;
-            int far_width = row_r[MIN(row_num - 1, up_line + window)] -
-                row_l[MIN(row_num - 1, up_line + window)] + 1;
-            if(up_line > low_line + corner_gap && wide_width - near_width >= jump &&
-               wide_width - far_width >= jump / 2)
-            {
-                ImagePoint left_low = edge_l[MAX(0, left_low_index - 1)];
-                ImagePoint right_low = edge_r[MAX(0, right_low_index - 1)];
-                ImagePoint left_up = edge_l[left_up_index];
-                ImagePoint right_up = edge_r[right_up_index];
-                if(left_low.y < right_low.y && left_up.y < right_up.y)
-                {
-                    return search_save_crossroad(left_low, left_up, right_low, right_up, true);
-                }
-            }
+            low.x = lower; low.y = row[lower];
+        }
+        else
+        {
+            int end = MIN(count - 1, upper + MAX(4, IMG_H / 16));
+            // Fit only the local exit segment, before a far bend or island.
+            while(end > upper + 2 && abs(row[end] - row[upper]) > 2 * (end - upper)) end--;
+            float outward = (float)(row[end] - row[upper]) / (end - upper);
+            if((side == 0 && outward < 0) || (side == 1 && outward > 0)) return false;
+            low.x = 0;
+            low.y = (int)floorf(row[upper] - outward * upper + 0.5f);
         }
     }
-
-    // 已经处在十字内部时，近端下角在图像外，只保留上方两角并向近端外侧延伸。
-    int left_up_index = search_transition(smooth_l, row_num, window, search_end, 1, jump, window);
-    int right_up_index = search_transition(smooth_r, row_num, window, search_end, -1, jump, window);
-    if(left_up_index < 0 || right_up_index < 0 ||
-       abs(left_up_index - right_up_index) > pair_gap)
-    {
-        return false;
-    }
-    int upper_line = MAX(left_up_index, right_up_index);
-    int bottom_width = row_r[0] - row_l[0] + 1;
-    int upper_width = row_r[upper_line] - row_l[upper_line] + 1;
-    bool bottom_wide = row_l[0] <= frame_margin && row_r[0] >= IMG_W - 1 - frame_margin;
-    bottom_wide = bottom_wide || bottom_width - upper_width >= MAX(jump, IMG_W / 5);
-    if(!bottom_wide || upper_line < corner_gap)
-    {
-        return false;
-    }
-
-    ImagePoint left_low = {0, row_l[0] <= frame_margin ? 0 : row_l[0]};
-    ImagePoint right_low = {0, row_r[0] >= IMG_W - 1 - frame_margin ? IMG_W - 1 : row_r[0]};
-    ImagePoint left_up = edge_l[left_up_index];
-    ImagePoint right_up = edge_r[right_up_index];
-    if(left_up.y >= right_up.y || right_low.y - left_low.y < upper_width)
-    {
-        return false;
-    }
-    return search_save_crossroad(left_low, left_up, right_low, right_up, false);
+    return search_save_crossroad(row_l, row_r, count, low_l, up_l, low_r, up_r);
 }
 
 /**
- * @brief 单边缺失时，从可靠中线连续预测，不在单双边之间逐行切换取中点。
- * @note 参考半宽只用于初始定位、边界移动量和安全余量；相机或 ROI 改变后必须重新标定。
+ * @brief 单边缺失时，用对应行的参考半宽估计引导点。
+ * @note 参考图为 160x97，行号从底部向上；相机位置或 ROI 改变后必须重新标定。
  */
 static bool search_near_mid(void)
 {
-    // -1 表示参考图该行被裁切，没有可靠半宽。
+    // -1 表示参考图该行被裁切，没有可靠半宽；不猜测、不向图像边框夹紧。
     static const float half_width[97] = {
         -1.0f, -1.0f, -1.0f, -1.0f, 69.0f, 68.0f, 68.0f, 67.0f, 67.0f, 66.5f,
         66.0f, 65.0f, 64.5f, 64.0f, 63.5f, 63.0f, 62.5f, 61.5f, 61.5f, 60.5f,
@@ -500,185 +480,60 @@ static bool search_near_mid(void)
     }
 
     mid_point_num = 0;
-    bool predicting = false;
-    float position = 0;
-    float velocity = 0;
-    int previous_line = -1;
-    int previous_left = 0;
-    int previous_right = IMG_W - 1;
-    bool previous_left_valid = false;
-    bool previous_right_valid = false;
-    float previous_real_mid = 0;
-    int previous_real_line = -1;
-    int stable_real_num = 0;
-    const int frame_margin = MAX(3, IMG_W / 32);
+    int previous_mode = -1;
+    float mid_offset = 0;
     for(int i = 0; i < row_num && mid_point_num < MAX_MID_POINT_NUM; i++)
     {
         int line = edge_l[i].x;
         bool left_valid = edge_l[i].y > 0;
         bool right_valid = edge_r[i].y < IMG_W - 1;
+        int mid = (edge_l[i].y + edge_r[i].y) / 2;
         if(!left_valid && !right_valid)
         {
             break; // 两侧都没有真实边界，不能确定引导线。
         }
-
-        int lost_side = left_valid && !right_valid ? 1 : (!left_valid && right_valid ? -1 : 0);
-        bool persistent_loss = false;
-        if(lost_side != 0)
+        if(!left_valid || !right_valid)
         {
-            int cover_num = 0;
-            for(int k = 0; k < 3 && i + k < row_num; k++)
+            if(line < 0 || line >= 97 || half_width[line] < 0)
             {
-                bool next_left_valid = edge_l[i + k].y > 0;
-                bool next_right_valid = edge_r[i + k].y < IMG_W - 1;
-                int next_lost_side = next_left_valid && !next_right_valid ? 1 :
-                    (!next_left_valid && next_right_valid ? -1 : 0);
-                if(next_lost_side != lost_side)
-                {
-                    break;
-                }
-                cover_num++;
+                if(mid_point_num > 0) { break; }
+                continue; // 底部无参考值时，从第一条可标定行开始。
             }
-            persistent_loss = cover_num >= 3;
-        }
-
-        bool measured_valid = false;
-        float measured_mid = 0;
-        if(left_valid && right_valid)
-        {
-            measured_mid = (edge_l[i].y + edge_r[i].y) / 2.0f;
-            measured_valid = true;
-        }
-        else if(line >= 0 && line < 97 && half_width[line] >= 0)
-        {
-            // 仅在没有历史中线时提供预测初值；进入预测后不再用它直接生成中点。
-            measured_mid = left_valid ? edge_l[i].y + half_width[line] : edge_r[i].y - half_width[line];
-            measured_valid = measured_mid >= 0 && measured_mid <= IMG_W - 1;
-        }
-        if(!measured_valid)
-        {
-            if(mid_point_num > 0)
+            // 当前行所在缺边段至少连续三行；前后均检查，避免在段尾提前停止。
+            int cover_num = 1;
+            for(int direction = -1; direction <= 1; direction += 2)
+            {
+                for(int k = 1; k <= 2; k++)
+                {
+                    int j = i + direction * k;
+                    if(j < 0 || j >= row_num || (edge_l[j].y > 0) != left_valid ||
+                       (edge_r[j].y < IMG_W - 1) != right_valid)
+                    {
+                        break;
+                    }
+                    cover_num++;
+                }
+            }
+            if(cover_num < 3)
             {
                 break;
             }
-            continue;
-        }
-
-        if(mid_point_num == 0)
-        {
-            if(lost_side != 0 && !persistent_loss)
-            {
-                continue;
-            }
-            position = measured_mid;
-            predicting = lost_side != 0;
-            if(left_valid && right_valid)
-            {
-                previous_real_mid = measured_mid;
-                previous_real_line = line;
-            }
-        }
-        else
-        {
-            int line_step = MAX(1, line - previous_line);
-            if(!predicting && lost_side == 0)
-            {
-                if(previous_real_line >= 0)
-                {
-                    float measured_velocity = (measured_mid - previous_real_mid) /
-                        MAX(1, line - previous_real_line);
-                    velocity = 0.65f * velocity + 0.35f * measured_velocity;
-                }
-                position = measured_mid;
-                previous_real_mid = measured_mid;
-                previous_real_line = line;
-                stable_real_num = 0;
-            }
-            else
-            {
-                if(!predicting)
-                {
-                    if(!persistent_loss)
-                    {
-                        break; // 孤立触边不启动预测，避免把噪声延伸成弯道。
-                    }
-                    predicting = true;
-                    stable_real_num = 0;
-                }
-
-                // 先按上一时刻的位置和速度预测；单边只校正速度，不重新计算绝对中点。
-                float predicted = position + velocity * line_step;
-                if(lost_side == 1 && previous_left_valid && half_width[line] >= 0 &&
-                   previous_line >= 0 && half_width[previous_line] >= 0)
-                {
-                    float measured_velocity = (edge_l[i].y - previous_left +
-                        half_width[line] - half_width[previous_line]) / line_step;
-                    float change = MAX(-0.5f, MIN(0.5f, measured_velocity - velocity));
-                    velocity += 0.45f * change;
-                    predicted = position + velocity * line_step;
-                }
-                else if(lost_side == -1 && previous_right_valid && half_width[line] >= 0 &&
-                        previous_line >= 0 && half_width[previous_line] >= 0)
-                {
-                    float measured_velocity = (edge_r[i].y - previous_right -
-                        half_width[line] + half_width[previous_line]) / line_step;
-                    float change = MAX(-0.5f, MIN(0.5f, measured_velocity - velocity));
-                    velocity += 0.45f * change;
-                    predicted = position + velocity * line_step;
-                }
-
-                if(lost_side == 0)
-                {
-                    // 双边恢复后先小幅拉回；连续稳定后才交还给真实中点，避免再次折线。
-                    float residual = measured_mid - predicted;
-                    float correction = MAX(-0.75f, MIN(0.75f, 0.18f * residual));
-                    position = predicted + correction;
-                    if(previous_real_line >= 0)
-                    {
-                        float measured_velocity = (measured_mid - previous_real_mid) /
-                            MAX(1, line - previous_real_line);
-                        float change = MAX(-0.5f, MIN(0.5f, measured_velocity - velocity));
-                        velocity += 0.25f * change;
-                    }
-                    previous_real_mid = measured_mid;
-                    previous_real_line = line;
-                    stable_real_num = fabsf(residual) < 2.0f ? stable_real_num + 1 : 0;
-                    if(stable_real_num >= 6)
-                    {
-                        predicting = false;
-                        position = measured_mid;
-                    }
-                }
-                else
-                {
-                    position = predicted;
-                    stable_real_num = 0;
-                }
-            }
-        }
-
-        if(position < 0 || position > IMG_W - 1)
-        {
-            break;
-        }
-        if(predicting)
-        {
-            if(position < frame_margin || position > IMG_W - 1 - frame_margin)
+            float estimate = left_valid ? edge_l[i].y + half_width[line] : edge_r[i].y - half_width[line];
+            mid = (int)(estimate + 0.5f);
+            if(estimate < 0 || estimate > IMG_W - 1)
             {
                 break;
             }
-            if(line >= 0 && line < 97 && half_width[line] >= 0)
-            {
-                float min_clearance = MAX(3.0f, 0.65f * half_width[line]);
-                if((left_valid && position - edge_l[i].y < min_clearance) ||
-                   (right_valid && edge_r[i].y - position < min_clearance))
-                {
-                    break; // 预测已贴近可见边界，宁可提前结束也不输出危险终点。
-                }
-            }
         }
-
-        int mid = (int)(position + 0.5f);
+        // 在双边中点和单边估计之间切换时，逐行消除位置差，避免横向突跳。
+        int mode = left_valid && right_valid ? 0 : (left_valid ? 1 : 2);
+        if(previous_mode >= 0 && mode != previous_mode && mid_point_num > 0)
+        {
+            mid_offset = mid_points[mid_point_num - 1].y - mid;
+        }
+        mid_offset *= 0.65f;
+        mid = (int)(mid + mid_offset + 0.5f);
+        previous_mode = mode;
         if(mid < 0 || mid >= IMG_W || !IS_WHITE(line, mid))
         {
             break;
@@ -702,12 +557,6 @@ static bool search_near_mid(void)
         mid_points[mid_point_num].x = line;
         mid_points[mid_point_num].y = mid;
         mid_point_num++;
-
-        previous_line = line;
-        previous_left = edge_l[i].y;
-        previous_right = edge_r[i].y;
-        previous_left_valid = left_valid;
-        previous_right_valid = right_valid;
     }
     return true; // 已检查缺边，结果可以为空；不能再退回边框平均值。
 }
@@ -904,46 +753,6 @@ static void search_save_mid(const SearchPoint *points, int point_num)
     }
 }
 
-static SearchPoint search_column_mid(const int *column_start, const int *column_end,
-                                     const int *column_y, const uint8_t *column_virtual,
-                                     int expected_width, int column_num, int index, int min_width)
-{
-    float sum = 0;
-    float weight_sum = 0;
-    for(int offset = -2; offset <= 2; offset++)
-    {
-        int current = index + offset;
-        if(current < 0 || current >= column_num)
-        {
-            continue;
-        }
-        int width = column_end[current] - column_start[current] + 1;
-        if(width < min_width)
-        {
-            continue;
-        }
-        float center = (column_start[current] + column_end[current]) / 2.0f;
-        if(column_virtual[current] == 1)
-        {
-            center = column_end[current] - (expected_width - 1) / 2.0f;
-        }
-        else if(column_virtual[current] == 2)
-        {
-            center = column_start[current] + (expected_width - 1) / 2.0f;
-        }
-        float weight = offset == 0 ? 4.0f : (abs(offset) == 1 ? 2.0f : 1.0f);
-        sum += weight * center;
-        weight_sum += weight;
-    }
-    SearchPoint point;
-    point.x = weight_sum > 0 ? sum / weight_sum :
-        (column_virtual[index] == 1 ? column_end[index] - (expected_width - 1) / 2.0f :
-        (column_virtual[index] == 2 ? column_start[index] + (expected_width - 1) / 2.0f :
-        (column_start[index] + column_end[index]) / 2.0f));
-    point.y = (float)column_y[index];
-    return point;
-}
-
 /**
  * @brief 弯道优化模块，读取原搜线结果，只更新边界点和中线点。
  */
@@ -974,7 +783,6 @@ static void search_curve_mid(void)
     const int turn_window = 3 * window;
     const int turn_change = MAX(2, IMG_W / 80);
     const int column_min = MAX(5, IMG_W / 25);
-    const int column_width_min = MAX(5, IMG_H / 20);
     int turn_line = -1;
     int turn_direction = 0; // 1 为右弯，-1 为左弯
     for(int i = turn_window; i + turn_window < row_num; i++)
@@ -1029,21 +837,16 @@ static void search_curve_mid(void)
         }
     }
 
-    // 远段逐列搜索上下边界。这里 x 向上，所以 start 为下边界，end 为上边界。
-    // 当远端弯道被画面边缘裁掉时，参考车端补线思路，用转折处宽度虚拟缺失边界。
+    // 远段逐列搜索上下真实边界。这里 x 向上，所以 start 为下边界，end 为上边界。
     static int column_start[IMG_W], column_end[IMG_W], column_y[IMG_W];
-    static uint8_t column_virtual[IMG_W];
     int column_num = 0;
-    int bend_width = column_width_min;
     if(turn_line >= 0)
     {
         int corner_y = turn_direction > 0 ? smooth_r[turn_line] : smooth_l[turn_line];
-        bend_width = MIN(IMG_H - 1, MAX(column_width_min, row_r[turn_line] - row_l[turn_line] + 1));
         for(int y = corner_y + turn_direction * window; y >= 0 && y < IMG_W; y += turn_direction)
         {
             int best_start = -1;
             int best_end = -1;
-            uint8_t best_virtual = 0;
             int best_distance = 2 * IMG_H + 1;
             for(int x = 0; x < IMG_H; )
             {
@@ -1055,20 +858,7 @@ static void search_curve_mid(void)
                 int start = x;
                 do { x++; } while(x < IMG_H && search_img[x][y]);
                 int end = x - 1;
-                int width = end - start + 1;
-                uint8_t is_virtual = 0; // 1: 下边界缺失，2: 上边界缺失
-                if(start == 0 && end > start)
-                {
-                    start = MAX(0, end - bend_width + 1);
-                    is_virtual = 1;
-                }
-                else if(end == IMG_H - 1 && end > start)
-                {
-                    end = MIN(IMG_H - 1, start + bend_width - 1);
-                    is_virtual = 2;
-                }
-                width = end - start + 1;
-                if(width < column_width_min || start < turn_line - window)
+                if(start == 0 || end == IMG_H - 1 || end - start < 2 || start < turn_line - window)
                 {
                     continue;
                 }
@@ -1086,7 +876,6 @@ static void search_curve_mid(void)
                     best_distance = distance;
                     best_start = start;
                     best_end = end;
-                    best_virtual = is_virtual;
                 }
             }
             if(best_start < 0)
@@ -1100,8 +889,7 @@ static void search_curve_mid(void)
             }
             column_start[column_num] = best_start;
             column_end[column_num] = best_end;
-            column_y[column_num] = y;
-            column_virtual[column_num++] = best_virtual;
+            column_y[column_num++] = y;
         }
         // 至少连续若干列，且整体横向位移大于纵向位移，才确认远段。
         if(column_num < column_min || abs(column_start[column_num - 1] + column_end[column_num - 1] -
@@ -1131,70 +919,32 @@ static void search_curve_mid(void)
     static SearchPoint points[5 * (IMG_H + IMG_W) + 4];
     int point_num = 0;
     int near_line = turn_line >= 0 ? MAX(0, turn_line - 2 * window) : row_num - 1;
-    if(search_near_valid)
+    for(int i = 0; i <= near_line; i++)
     {
-        for(int i = 0; i < mid_point_num && mid_points[i].x <= near_line; i++)
+        // 单边被图像裁掉时，不用图像边框代替赛道边界求中点。
+        if(row_l[i] == 0 || row_r[i] == IMG_W - 1)
         {
-            SearchPoint point = {(float)mid_points[i].x, (float)mid_points[i].y};
-            if(!search_white(point.x, point.y))
+            if(point_num > 0)
             {
                 break;
             }
-            if(point_num > 0 && !search_segment(points[point_num - 1], point))
-            {
-                break;
-            }
-            points[point_num++] = point;
+            continue;
         }
-        // 输出数组很小时预测线可能不足以估计切向；此时只用丢边前的真实双边中点补足拟合输入。
-        if(point_num < window + 1)
+        SearchPoint point = {(float)i, (row_l[i] + row_r[i]) / 2.0f};
+        if(point_num > 0 && !search_segment(points[point_num - 1], point))
         {
-            point_num = 0;
-            for(int i = 0; i <= near_line; i++)
-            {
-                if(row_l[i] == 0 || row_r[i] == IMG_W - 1)
-                {
-                    break;
-                }
-                SearchPoint point = {(float)i, (row_l[i] + row_r[i]) / 2.0f};
-                if(point_num > 0 && !search_segment(points[point_num - 1], point))
-                {
-                    break;
-                }
-                points[point_num++] = point;
-            }
+            break;
         }
-    }
-    else
-    {
-        for(int i = 0; i <= near_line; i++)
-        {
-            // 单边被图像裁掉时，不用图像边框代替赛道边界求中点。
-            if(row_l[i] == 0 || row_r[i] == IMG_W - 1)
-            {
-                if(point_num > 0)
-                {
-                    break;
-                }
-                continue;
-            }
-            SearchPoint point = {(float)i, (row_l[i] + row_r[i]) / 2.0f};
-            if(point_num > 0 && !search_segment(points[point_num - 1], point))
-            {
-                break;
-            }
-            points[point_num++] = point;
-        }
+        points[point_num++] = point;
     }
 
     bool curve_valid = false;
-    bool fallback_valid = false;
     if(column_num >= column_min && point_num >= window + 1)
     {
         SearchPoint p[4];
         p[0] = points[point_num - 1];
-        p[3] = search_column_mid(column_start, column_end, column_y, column_virtual,
-            bend_width, column_num, column_join, column_width_min);
+        p[3].x = (column_start[column_join] + column_end[column_join]) / 2.0f;
+        p[3].y = (float)column_y[column_join];
         // 对一小段中点做线性拟合，估计首尾方向，避免使用两个噪声点。
         float slope = 0;
         float denominator = 0;
@@ -1226,17 +976,7 @@ static void search_curve_mid(void)
         float distance = sqrtf(dx * dx + dy * dy);
         float a = distance / 3;
         float b = distance / 3;
-        float end_clearance = MIN(p[3].x - column_start[column_join], column_end[column_join] - p[3].x);
-        bool curve_from_virtual = false;
-        for(int i = column_join; i < column_num; i++)
-        {
-            if(column_virtual[i])
-            {
-                curve_from_virtual = true;
-                break;
-            }
-        }
-        curve_valid = distance > 1 && dx > 0 && dy * turn_direction > 0 && end_clearance >= 2.0f;
+        curve_valid = distance > 1 && dx > 0 && dy * turn_direction > 0;
 
         // 扁弯中，固定用弦长的 1/3 作初值可能使法向截线伸出画面。
         // 先在少量候选长度中选取有真实两侧边界支持、居中误差较小的一组。
@@ -1363,23 +1103,10 @@ static void search_curve_mid(void)
         }
         for(int i = column_join + 1; i < column_num && curve_valid; i++)
         {
-            int width = column_end[i] - column_start[i] + 1;
-            if(width < column_width_min)
+            SearchPoint point = {(column_start[i] + column_end[i]) / 2.0f, (float)column_y[i]};
+            if(!search_segment(points[point_num - 1], point))
             {
-                break;
-            }
-            SearchPoint point = search_column_mid(column_start, column_end, column_y, column_virtual,
-                bend_width, column_num, i, column_width_min);
-            float clearance = MIN(point.x - column_start[i], column_end[i] - point.x);
-            int frame_margin = MAX(3, IMG_W / 32);
-            if((turn_direction > 0 && point.y > IMG_W - 1 - frame_margin) ||
-               (turn_direction < 0 && point.y < frame_margin))
-            {
-                break;
-            }
-            if(clearance < 2.0f || !search_white(point.x, point.y) ||
-               !search_segment(points[point_num - 1], point))
-            {
+                curve_valid = false;
                 break;
             }
             points[point_num++] = point;
@@ -1388,117 +1115,9 @@ static void search_curve_mid(void)
         {
             point_num = near_num; // 验证失败，仅输出已确认的近段。
         }
-        else if(curve_from_virtual)
-        {
-            fallback_valid = true; // 单边宽度预测得到的远段，不标记为完整实测曲线。
-            curve_valid = false;
-        }
     }
 
-    if(!curve_valid && !fallback_valid && column_num >= column_min && point_num > 0)
-    {
-        int start = column_join >= 0 ? column_join : 0;
-        int before_fallback = point_num;
-        bool predicting = false;
-        float predicted_x = points[point_num - 1].x;
-        float velocity = 0;
-        int previous_column = -1;
-        // 用已有中线末段估计每前进一列时的纵向位移，作为远端预测初值。
-        for(int i = point_num - 2; i >= 0; i--)
-        {
-            float progress = (points[point_num - 1].y - points[i].y) * turn_direction;
-            if(progress >= 2.0f)
-            {
-                velocity = (points[point_num - 1].x - points[i].x) / progress;
-                break;
-            }
-        }
-        velocity = MAX(-1.5f, MIN(1.5f, velocity));
-        const int frame_margin = MAX(3, IMG_W / 32);
-        for(int i = start; i < column_num && point_num < 5 * (IMG_H + IMG_W) + 4; i++)
-        {
-            int width = column_end[i] - column_start[i] + 1;
-            if(width < column_width_min)
-            {
-                break;
-            }
-            int column_step = previous_column >= 0 ?
-                MAX(1, abs(column_y[i] - column_y[previous_column])) :
-                MAX(1, (int)fabsf(column_y[i] - points[point_num - 1].y));
-            bool virtual_now = column_virtual[i] != 0;
-            SearchPoint point;
-            if(!predicting && !virtual_now)
-            {
-                point = search_column_mid(column_start, column_end, column_y, column_virtual,
-                    bend_width, column_num, i, column_width_min);
-                float progress = (point.y - points[point_num - 1].y) * turn_direction;
-                if(progress > 0.5f)
-                {
-                    float measured_velocity = (point.x - points[point_num - 1].x) / progress;
-                    velocity = 0.65f * velocity + 0.35f * MAX(-1.5f, MIN(1.5f, measured_velocity));
-                }
-                predicted_x = point.x;
-            }
-            else
-            {
-                predicting = true;
-                if(previous_column >= 0 && virtual_now)
-                {
-                    int current_boundary = column_virtual[i] == 1 ? column_end[i] : column_start[i];
-                    int previous_boundary = column_virtual[i] == 1 ?
-                        column_end[previous_column] : column_start[previous_column];
-                    float measured_velocity = (current_boundary - previous_boundary) /
-                        (float)column_step;
-                    float change = MAX(-0.35f, MIN(0.35f, measured_velocity - velocity));
-                    velocity += 0.4f * change;
-                }
-                predicted_x += velocity * column_step;
-                point.x = predicted_x;
-                point.y = (float)column_y[i];
-                if(!virtual_now)
-                {
-                    // 边界恢复时只缓慢校正预测，不再立即切回左右边界中点。
-                    SearchPoint observed = search_column_mid(column_start, column_end, column_y,
-                        column_virtual, bend_width, column_num, i, column_width_min);
-                    float correction = MAX(-0.75f, MIN(0.75f, 0.15f * (observed.x - point.x)));
-                    point.x += correction;
-                    predicted_x = point.x;
-                }
-            }
-
-            float clearance = MIN(point.x - column_start[i], column_end[i] - point.x);
-            if((turn_direction > 0 && point.y > IMG_W - 1 - frame_margin) ||
-               (turn_direction < 0 && point.y < frame_margin))
-            {
-                break;
-            }
-            if(predicting)
-            {
-                if(point.x < frame_margin || point.x > IMG_H - 1 - frame_margin)
-                {
-                    break;
-                }
-                if(column_virtual[i] == 1)
-                {
-                    clearance = column_end[i] - point.x;
-                }
-                else if(column_virtual[i] == 2)
-                {
-                    clearance = point.x - column_start[i];
-                }
-            }
-            if(clearance < 3.0f || !search_white(point.x, point.y) ||
-               !search_segment(points[point_num - 1], point))
-            {
-                break;
-            }
-            points[point_num++] = point;
-            previous_column = i;
-        }
-        fallback_valid = point_num > before_fallback;
-    }
-
-    if(!curve_valid && !fallback_valid && search_near_valid)
+    if(!curve_valid && search_near_valid)
     {
         return; // 远弯证据不足时，保留单边补偿结果和原始边界。
     }
@@ -1517,15 +1136,11 @@ static void search_curve_mid(void)
                 points[point_num++].y = (float)y;
             }
         }
-        if(curve_valid || fallback_valid)
+        if(curve_valid)
         {
             for(int i = 0; i < column_num; i++)
             {
                 bool upper = (side == 0 && turn_direction > 0) || (side == 1 && turn_direction < 0);
-                if((upper && (column_virtual[i] & 2)) || (!upper && (column_virtual[i] & 1)))
-                {
-                    continue; // 虚拟边界只辅助预测，不对外伪装成真实边界。
-                }
                 points[point_num].x = (float)(upper ? column_end[i] : column_start[i]);
                 points[point_num++].y = (float)column_y[i];
             }
