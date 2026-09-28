@@ -41,13 +41,16 @@ static cv::Mat g_overlay_frame; // 带算法标注的调试图
 #endif
 
 // ============ 斑马线识别相关变量 ============
-#define ZEBRA_JUMP_THRESHOLD    10      // 单行黑白跳变次数阈值（对应第一份代码 j > 10）
-#define ZEBRA_SCAN_START_LINE   5       // 起始扫描行（避开底部噪声）
-#define ZEBRA_SCAN_END_LINE     55      // 结束扫描行（对应第一份代码 30~55，这里放宽）
-#define ZEBRA_CONFIRM_LINES     2       // 连续多少行满足才确认（第一份代码是单行命中即确认）
+#define ZEBRA_JUMP_THRESHOLD    10      // 单行黑白跳变次数阈值
+#define ZEBRA_SCAN_START_LINE   30      // 起始扫描行
+#define ZEBRA_SCAN_END_LINE     55      // 结束扫描行
+#define ZEBRA_CONFIRM_LINES     2       // 连续多少行满足才确认
+#define ZEBRA_REPAIR_MARGIN     2       // 补线时上下各多补几行（过渡）
 
 uint8_t g_zebra_flag = 0;               // 1 = 检测到斑马线
 int     g_zebra_line  = 0;              // 首次检测到斑马线的行号
+int     g_zebra_top   = -1;             // 斑马线区域上边界（行号）
+int     g_zebra_bottom= -1;             // 斑马线区域下边界（行号）
 // ==============================================
 
 /**
@@ -817,31 +820,30 @@ static void search_curve_mid(void)
 }
 
 /**
- * @brief 斑马线识别（移植自第一份代码 Barn_test_in 思路）
+ * @brief 斑马线识别 + 补线（纵向插值法）
  * @note  核心判据：一行内黑白跳变次数 > ZEBRA_JUMP_THRESHOLD
- *        对应第一份代码：
- *          for (Ysite = 30; Ysite < 55; Ysite++) {
- *            j = 0;
- *            for (Xsite = LeftBorder; Xsite < RightBorder; Xsite++)
- *              if (Pixle[Ysite][Xsite] != Pixle[Ysite][Xsite+1]) j++;
- *            if (j > 10) { ImageStatus.Road_type = Barn_in; break; }
- *          }
+ *        确认斑马线后，用斑马线上下方最近的有效边沿行线性插值补边沿
+ *        必须在 edge_l / edge_r 提取之后调用
  */
 static void ZebraDetect(void)
 {
-    g_zebra_flag = 0;
-    g_zebra_line = 0;
+    g_zebra_flag  = 0;
+    g_zebra_line  = 0;
+    g_zebra_top   = -1;
+    g_zebra_bottom= -1;
+
+    // ---- 1. 扫描每行，记录哪些行是斑马线行 ----
+    static uint8_t zebra_line_flag[IMG_H] = {0};
+    memset(zebra_line_flag, 0, sizeof(zebra_line_flag));
 
     int confirm_cnt = 0;
+    int confirmed = 0;   // 是否已确认斑马线
 
-    // 扫描图像中下部（对应第一份代码 30~55 行，这里放宽到 5~55）
     for(int line = ZEBRA_SCAN_START_LINE;
         line < ZEBRA_SCAN_END_LINE && line < IMG_H;
         line++)
     {
-        int jump_cnt = 0;   // 本行黑白跳变次数
-
-        // 统计本行黑白跳变（对应第一份代码的 j++）
+        int jump_cnt = 0;
         for(int i = 0; i < IMG_W - 1; i++)
         {
             if(IS_WHITE(line, i) != IS_WHITE(line, i + 1))
@@ -850,25 +852,128 @@ static void ZebraDetect(void)
             }
         }
 
-        // 跳变次数超过阈值 → 本行疑似斑马线
         if(jump_cnt > ZEBRA_JUMP_THRESHOLD)
         {
-            confirm_cnt++;
-            if(g_zebra_line == 0)
-            {
-                g_zebra_line = line;   // 记录首次命中的行号
-            }
+            zebra_line_flag[line] = 1;
 
-            // 连续 N 行满足 → 确认斑马线
-            if(confirm_cnt >= ZEBRA_CONFIRM_LINES)
+            if(g_zebra_top < 0) g_zebra_top = line;
+            g_zebra_bottom = line;
+
+            confirm_cnt++;
+            if(!confirmed && confirm_cnt >= ZEBRA_CONFIRM_LINES)
             {
+                confirmed = 1;
                 g_zebra_flag = 1;
-                return;
+                g_zebra_line = g_zebra_top;
             }
         }
         else
         {
-            confirm_cnt = 0;   // 中断则清零
+            confirm_cnt = 0;
+        }
+    }
+
+    // 没检测到斑马线，直接返回
+    if(!g_zebra_flag)
+    {
+        return;
+    }
+
+    // ---- 2. 找斑马线下方最近的有效边沿行 ----
+    int below_line = g_zebra_bottom + 1;
+    while(below_line < IMG_H)
+    {
+        bool found_l = false, found_r = false;
+        for(int k = 0; k < edge_num_l; k++)
+            if(edge_l[k].x == below_line) { found_l = true; break; }
+        for(int k = 0; k < edge_num_r; k++)
+            if(edge_r[k].x == below_line) { found_r = true; break; }
+        if(found_l && found_r) break;
+        below_line++;
+    }
+
+    // ---- 3. 找斑马线上方最近的有效边沿行 ----
+    int above_line = g_zebra_top - 1;
+    while(above_line >= 0)
+    {
+        bool found_l = false, found_r = false;
+        for(int k = 0; k < edge_num_l; k++)
+            if(edge_l[k].x == above_line) { found_l = true; break; }
+        for(int k = 0; k < edge_num_r; k++)
+            if(edge_r[k].x == above_line) { found_r = true; break; }
+        if(found_l && found_r) break;
+        above_line--;
+    }
+
+    // 上下都找不到有效行 → 无法补线，只返回识别结果
+    if(below_line >= IMG_H || above_line < 0)
+    {
+        return;
+    }
+
+    // ---- 4. 取上下两行的左右边沿值 ----
+    int below_l = 0, below_r = IMG_W - 1;
+    int above_l = 0, above_r = IMG_W - 1;
+
+    for(int k = 0; k < edge_num_l; k++)
+    {
+        if(edge_l[k].x == below_line) below_l = edge_l[k].y;
+        if(edge_l[k].x == above_line) above_l = edge_l[k].y;
+    }
+    for(int k = 0; k < edge_num_r; k++)
+    {
+        if(edge_r[k].x == below_line) below_r = edge_r[k].y;
+        if(edge_r[k].x == above_line) above_r = edge_r[k].y;
+    }
+
+    // ---- 5. 在斑马线区域线性插值补边沿 ----
+    // 补线范围：[g_zebra_top - ZEBRA_REPAIR_MARGIN, g_zebra_bottom + ZEBRA_REPAIR_MARGIN]
+    int repair_top    = MAX(0, g_zebra_top - ZEBRA_REPAIR_MARGIN);
+    int repair_bottom = MIN(IMG_H - 1, g_zebra_bottom + ZEBRA_REPAIR_MARGIN);
+
+    for(int line = repair_top; line <= repair_bottom; line++)
+    {
+        // 只补斑马线行，或者紧邻的过渡行
+        if(!zebra_line_flag[line] &&
+           line != repair_top && line != repair_bottom)
+        {
+            continue;
+        }
+
+        // 线性插值参数 t：line=below_line 时 t=0；line=above_line 时 t=1
+        float t = (float)(line - below_line) / (float)(above_line - below_line);
+
+        int new_l = (int)(below_l + t * (above_l - below_l) + 0.5f);
+        int new_r = (int)(below_r + t * (above_r - below_r) + 0.5f);
+
+        // 限幅，防止越界
+        new_l = MAX(0, MIN(IMG_W - 1, new_l));
+        new_r = MAX(0, MIN(IMG_W - 1, new_r));
+
+        // 保证左边沿 < 右边沿
+        if(new_l >= new_r)
+        {
+            continue;
+        }
+
+        // 写回 edge_l
+        for(int k = 0; k < edge_num_l; k++)
+        {
+            if(edge_l[k].x == line)
+            {
+                edge_l[k].y = new_l;
+                break;
+            }
+        }
+
+        // 写回 edge_r
+        for(int k = 0; k < edge_num_r; k++)
+        {
+            if(edge_r[k].x == line)
+            {
+                edge_r[k].y = new_r;
+                break;
+            }
         }
     }
 }
@@ -990,8 +1095,11 @@ int Image_Init(void)
         return -1;
     }
     turning_center = IMAGE_CENTER_X;
+    
     g_zebra_flag = 0;   // 新增
     g_zebra_line = 0;   // 新增
+     g_zebra_top = -1;
+    g_zebra_bottom = -1;
     return 0;
 }
 
