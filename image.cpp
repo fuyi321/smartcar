@@ -52,6 +52,8 @@ static void variable_init(void)
 
 static void search_curve_mid(void); // 弯道优化模块
 static bool search_near_mid(void);  // 单边缺失时，用可靠中线趋势连续预测
+static bool search_crossroad_mid(void); // 十字路口补线模块
+static int search_median(int a, int b, int c);
 static bool search_near_valid = false;
 
 /**
@@ -200,9 +202,6 @@ void Search()
     // TODO: 斑马线识别
     // 提示: 白块段数
 
-    // TODO: 十字路口识别及处理
-    // 提示: 将边沿横坐标跳变大的点当作十字路口拐点，通过拐点来判定、处理十字路口
-
     // 赛道中线计算
     // 先按原方法计算中线；没有确认弯道时，保留该结果。
 
@@ -212,10 +211,254 @@ void Search()
         mid_points[i].x = edge_l[i].x;
         mid_points[i].y = (edge_l[i].y + edge_r[i].y) / 2;
     }
+    // 十字路口补线：四角完整时连接上下角点；车身进入十字后，从上角向外延伸。
+    if(search_crossroad_mid())
+    {
+        return;
+    }
     // 近弯单边补偿；远弯信息充分时，仍优先使用完整曲线。
     search_near_valid = search_near_mid();
     // 弯道优化：近段按行、远段按列，在过渡区域拟合曲线。
     search_curve_mid();
+}
+
+static int search_transition(const int *values, int count, int begin, int end,
+                             int direction, int min_change, int window)
+{
+    begin = MAX(1, begin);
+    end = MIN(count - 1, end);
+    for(int i = begin; i <= end; i++)
+    {
+        int before = values[MAX(0, i - window)];
+        int after = values[MIN(count - 1, i + window)];
+        if(direction * (after - before) < min_change)
+        {
+            continue;
+        }
+        int best = i;
+        int best_score = 0;
+        for(int j = MAX(1, i - window); j <= MIN(count - 1, i + window); j++)
+        {
+            int score = direction * (values[j] - values[j - 1]);
+            if(score > best_score)
+            {
+                best_score = score;
+                best = j;
+            }
+        }
+        return best;
+    }
+    return -1;
+}
+
+static int search_interp(ImagePoint a, ImagePoint b, int x)
+{
+    if(a.x == b.x)
+    {
+        return (a.y + b.y) / 2;
+    }
+    float t = (float)(x - a.x) / (float)(b.x - a.x);
+    int y = (int)(a.y + t * (b.y - a.y) + 0.5f);
+    return MAX(0, MIN(IMG_W - 1, y));
+}
+
+static int search_cross_boundary(int line, int y, int side)
+{
+    y = MAX(0, MIN(IMG_W - 1, y));
+    if(IS_WHITE(line, y))
+    {
+        return y;
+    }
+    for(int offset = 1; offset <= MAX(3, IMG_W / 20); offset++)
+    {
+        int next = y + side * offset;
+        if(next >= 0 && next < IMG_W && IS_WHITE(line, next))
+        {
+            return next;
+        }
+    }
+    return y;
+}
+
+static bool search_save_crossroad(ImagePoint left_low, ImagePoint left_up,
+                                  ImagePoint right_low, ImagePoint right_up,
+                                  bool lower_corners_visible)
+{
+    int row_num = MIN(MIN(edge_num_l, edge_num_r), MIN(MAX_EDGE_POINT_NUM, MAX_MID_POINT_NUM));
+    static ImagePoint new_l[MAX_EDGE_POINT_NUM];
+    static ImagePoint new_r[MAX_EDGE_POINT_NUM];
+    static ImagePoint new_mid[MAX_MID_POINT_NUM];
+    int new_num = 0;
+    int last_mid = -1;
+
+    for(int i = 0; i < row_num; i++)
+    {
+        int line = edge_l[i].x;
+        int left_y = edge_l[i].y;
+        int right_y = edge_r[i].y;
+        bool use_left = line >= left_low.x && line <= left_up.x;
+        bool use_right = line >= right_low.x && line <= right_up.x;
+
+        if(use_left)
+        {
+            left_y = search_interp(left_low, left_up, line);
+        }
+        if(use_right)
+        {
+            right_y = search_interp(right_low, right_up, line);
+        }
+        if(use_left || use_right)
+        {
+            if(!use_left)
+            {
+                left_y = search_interp(left_low, left_up, line);
+            }
+            if(!use_right)
+            {
+                right_y = search_interp(right_low, right_up, line);
+            }
+            left_y = search_cross_boundary(line, left_y, 1);
+            right_y = search_cross_boundary(line, right_y, -1);
+        }
+
+        if(right_y - left_y < MAX(6, IMG_W / 18))
+        {
+            break;
+        }
+        int mid = (left_y + right_y) / 2;
+        if(mid < 0 || mid >= IMG_W || !IS_WHITE(line, mid))
+        {
+            if(use_left || use_right)
+            {
+                break;
+            }
+            continue;
+        }
+        if(!lower_corners_visible && line > MAX(left_up.x, right_up.x) && last_mid >= 0 &&
+           abs(mid - last_mid) > MAX(8, IMG_W / 12))
+        {
+            break;
+        }
+        new_l[new_num].x = line;
+        new_l[new_num].y = left_y;
+        new_r[new_num].x = line;
+        new_r[new_num].y = right_y;
+        new_mid[new_num].x = line;
+        new_mid[new_num].y = mid;
+        last_mid = mid;
+        new_num++;
+    }
+
+    if(new_num < MAX(8, IMG_H / 8))
+    {
+        return false;
+    }
+    for(int i = 0; i < new_num; i++)
+    {
+        edge_l[i] = new_l[i];
+        edge_r[i] = new_r[i];
+        mid_points[i] = new_mid[i];
+    }
+    edge_num_l = new_num;
+    edge_num_r = new_num;
+    mid_point_num = new_num;
+    return true;
+}
+
+/**
+ * @brief 十字路口补线。
+ *
+ * 行号 x 从车身近处向远处递增；列号 y 从左到右递增。
+ */
+static bool search_crossroad_mid(void)
+{
+    int row_num = MIN(edge_num_l, edge_num_r);
+    if(row_num < MAX(12, IMG_H / 6))
+    {
+        return false;
+    }
+
+    static int row_l[IMG_H], row_r[IMG_H], smooth_l[IMG_H], smooth_r[IMG_H];
+    for(int i = 0; i < row_num; i++)
+    {
+        row_l[i] = edge_l[i].y;
+        row_r[i] = edge_r[i].y;
+    }
+    for(int i = 0; i < row_num; i++)
+    {
+        int before = MAX(0, i - 1);
+        int after = MIN(row_num - 1, i + 1);
+        smooth_l[i] = search_median(row_l[before], row_l[i], row_l[after]);
+        smooth_r[i] = search_median(row_r[before], row_r[i], row_r[after]);
+    }
+
+    const int window = MAX(3, IMG_H / 28);
+    const int corner_gap = MAX(5, IMG_H / 14);
+    const int jump = MAX(8, IMG_W / 12);
+    const int frame_margin = MAX(3, IMG_W / 32);
+    const int pair_gap = 3 * window;
+    int search_end = row_num - 1 - window;
+
+    int left_low_index = search_transition(smooth_l, row_num, window, search_end, -1, jump, window);
+    int right_low_index = search_transition(smooth_r, row_num, window, search_end, 1, jump, window);
+    if(left_low_index >= 0 && right_low_index >= 0 &&
+       abs(left_low_index - right_low_index) <= pair_gap)
+    {
+        int upper_begin = MAX(left_low_index, right_low_index) + corner_gap;
+        int left_up_index = search_transition(smooth_l, row_num, upper_begin, search_end, 1, jump, window);
+        int right_up_index = search_transition(smooth_r, row_num, upper_begin, search_end, -1, jump, window);
+        if(left_up_index >= 0 && right_up_index >= 0 &&
+           abs(left_up_index - right_up_index) <= pair_gap)
+        {
+            int low_line = MAX(left_low_index, right_low_index);
+            int up_line = MIN(left_up_index, right_up_index);
+            int near_width = row_r[MAX(0, low_line - window)] - row_l[MAX(0, low_line - window)] + 1;
+            int wide_line = MIN(row_num - 1, low_line + window);
+            int wide_width = row_r[wide_line] - row_l[wide_line] + 1;
+            int far_width = row_r[MIN(row_num - 1, up_line + window)] -
+                row_l[MIN(row_num - 1, up_line + window)] + 1;
+            if(up_line > low_line + corner_gap && wide_width - near_width >= jump &&
+               wide_width - far_width >= jump / 2)
+            {
+                ImagePoint left_low = edge_l[MAX(0, left_low_index - 1)];
+                ImagePoint right_low = edge_r[MAX(0, right_low_index - 1)];
+                ImagePoint left_up = edge_l[left_up_index];
+                ImagePoint right_up = edge_r[right_up_index];
+                if(left_low.y < right_low.y && left_up.y < right_up.y)
+                {
+                    return search_save_crossroad(left_low, left_up, right_low, right_up, true);
+                }
+            }
+        }
+    }
+
+    // 已经处在十字内部时，近端下角在图像外，只保留上方两角并向近端外侧延伸。
+    int left_up_index = search_transition(smooth_l, row_num, window, search_end, 1, jump, window);
+    int right_up_index = search_transition(smooth_r, row_num, window, search_end, -1, jump, window);
+    if(left_up_index < 0 || right_up_index < 0 ||
+       abs(left_up_index - right_up_index) > pair_gap)
+    {
+        return false;
+    }
+    int upper_line = MAX(left_up_index, right_up_index);
+    int bottom_width = row_r[0] - row_l[0] + 1;
+    int upper_width = row_r[upper_line] - row_l[upper_line] + 1;
+    bool bottom_wide = row_l[0] <= frame_margin && row_r[0] >= IMG_W - 1 - frame_margin;
+    bottom_wide = bottom_wide || bottom_width - upper_width >= MAX(jump, IMG_W / 5);
+    if(!bottom_wide || upper_line < corner_gap)
+    {
+        return false;
+    }
+
+    ImagePoint left_low = {0, row_l[0] <= frame_margin ? 0 : row_l[0]};
+    ImagePoint right_low = {0, row_r[0] >= IMG_W - 1 - frame_margin ? IMG_W - 1 : row_r[0]};
+    ImagePoint left_up = edge_l[left_up_index];
+    ImagePoint right_up = edge_r[right_up_index];
+    if(left_up.y >= right_up.y || right_low.y - left_low.y < upper_width)
+    {
+        return false;
+    }
+    return search_save_crossroad(left_low, left_up, right_low, right_up, false);
 }
 
 /**
