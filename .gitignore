@@ -1,0 +1,27 @@
+# CMake/build output
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+
+# Binaries and generated objects
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+*.out
+*.pdb
+
+# Local editor and OS noise
+.vs/
+*.swp
+*.swo
+*~
+Thumbs.db
+Desktop.ini
