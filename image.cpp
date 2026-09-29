@@ -142,17 +142,47 @@ static void search_target_mask(void)
             // 左右均穿过黑环回到外部白块，即本行局部为三个白块。
             int rays[4] = {target_ray(x, y, 0, -1), target_ray(x, y, 0, 1),
                            target_ray(x, y, -1, 0), target_ray(x, y, 1, 0)};
-            if(rays[0] < 0 || rays[1] < 0 || rays[2] < 0 || rays[3] < 0) continue;
+            // 左右方向必须完整（保证是横向的环，而非竖条/横线）。
+            if(rays[0] < 0 || rays[1] < 0) continue;
+            // 上下方向至少一个成功（保证是环，而非贯穿左右的纯横黑条）。
+            // 下边（靠近车头一侧）丢失时不再整体放弃，避免黑边被当作赛道边界。
+            if(rays[2] < 0 && rays[3] < 0) continue;
             int width = rays[1]%IMG_W-rays[0]%IMG_W;
-            int height = rays[3]/IMG_W-rays[2]/IMG_W;
-            if(width < 4 || height < 3 || width > height*6 || height > width*3) continue;
+            if(width < 4) continue;
+
             memset(black_seen, 0, sizeof(black_seen));
             bool border;
             int count = target_flood(rays[0]/IMG_W, rays[0]%IMG_W, false, black_seen, queue, border);
-            if(border || count > IMG_H*IMG_W/8 ||
-               !black_seen[rays[1]/IMG_W][rays[1]%IMG_W] ||
-               !black_seen[rays[2]/IMG_W][rays[2]%IMG_W] ||
-               !black_seen[rays[3]/IMG_W][rays[3]%IMG_W]) continue;
+            if(count > IMG_H*IMG_W/8) continue;
+
+            // 用黑区包围盒计算宽高，避免依赖可能丢失的纵向射线。
+            int min_r = IMG_H, max_r = -1, min_c = IMG_W, max_c = -1;
+            for(int i = 0; i < count; i++)
+            {
+                int rr = queue[i] / IMG_W, cc = queue[i] % IMG_W;
+                if(rr < min_r) min_r = rr;
+                if(rr > max_r) max_r = rr;
+                if(cc < min_c) min_c = cc;
+                if(cc > max_c) max_c = cc;
+            }
+            int bwidth = max_c - min_c;
+            int bheight = max_r - min_r;
+            if(bwidth < 4 || bheight < 3 || bwidth > bheight*6 || bheight > bwidth*3) continue;
+
+            // 环闭合性：左右黑点必须在黑区内；上下黑点只校验成功的那一个。
+            if(!black_seen[rays[0]/IMG_W][rays[0]%IMG_W] ||
+               !black_seen[rays[1]/IMG_W][rays[1]%IMG_W]) continue;
+            if((rays[2] >= 0 && !black_seen[rays[2]/IMG_W][rays[2]%IMG_W]) ||
+               (rays[3] >= 0 && !black_seen[rays[3]/IMG_W][rays[3]%IMG_W])) continue;
+
+            // 边界处理：允许下环带贴底（下边丢失），但不得触碰上/左/右边界，
+            // 以排除黑环带与赛道外侧黑色区域连通的误判。
+            if(border)
+            {
+                if(min_r != 0 || max_r == IMG_H-1 || min_c == 0 || max_c == IMG_W-1)
+                    continue;
+            }
+
             for(int i = 0; i < count; i++)
                 target_mask[queue[i] / IMG_W][queue[i] % IMG_W] = 1;
         }
