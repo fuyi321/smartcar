@@ -1,4 +1,4 @@
-#include "image.h"
+﻿#include "image.h"
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
@@ -124,6 +124,12 @@ static int target_ray(int row, int col, int dx, int dy)
     return row >= 0 && row < IMG_H && col >= 0 && col < IMG_W ? black : -1;
 }
 
+/**
+ * @brief 靶环识别补线：检测赛道内的黑白黑三层圆环结构，并将黑色环带写入掩膜。
+ * @note 黑色环带在赛道几何计算中视作白色，避免后续补线在环带处截断；
+ *       通过左右、上下四个方向的"白—黑—白"射线验证环结构，
+ *       下侧环带缺失时允许贴底，但不触碰上、左、右边界以免误判。
+ */
 static void search_target_mask(void)
 {
     static uint8_t black_seen[IMG_H][IMG_W];
@@ -148,12 +154,12 @@ static void search_target_mask(void)
             // 下边（靠近车头一侧）丢失时不再整体放弃，避免黑边被当作赛道边界。
             if(rays[2] < 0 && rays[3] < 0) continue;
             int width = rays[1]%IMG_W-rays[0]%IMG_W;
-            if(width < 6) continue;
+            if(width < 6) continue;  // 黑环宽度下限，过窄视为噪声
 
             memset(black_seen, 0, sizeof(black_seen));
             bool border;
             int count = target_flood(rays[0]/IMG_W, rays[0]%IMG_W, false, black_seen, queue, border);
-            if(count > IMG_H*IMG_W/12) continue;
+            if(count > IMG_H*IMG_W/12) continue;  // 黑区面积上限，排除大块黑色区域
 
             // 用黑区包围盒计算宽高，避免依赖可能丢失的纵向射线。
             int min_r = IMG_H, max_r = -1, min_c = IMG_W, max_c = -1;
@@ -167,6 +173,7 @@ static void search_target_mask(void)
             }
             int bwidth = max_c - min_c;
             int bheight = max_r - min_r;
+            // 黑区包围盒宽高比约束，排除细长条
             if(bwidth < 6 || bheight < 4 || bwidth > bheight*6 || bheight > bwidth*3) continue;
 
             // 环闭合性：左右黑点必须在黑区内；上下黑点只校验成功的那一个。
@@ -188,6 +195,11 @@ static void search_target_mask(void)
         }
 }
 
+/**
+ * @brief 斑马线识别补线：检测连续多行、每行至少八个白块的横纹结构并写入掩膜。
+ * @note 逐行统计白块数量，对满足条件的行段做连通填充，
+ *       使斑马线区域在赛道几何计算中视作白色，避免中线被截断。
+ */
 static void search_zebra_mask(void)
 {
     static uint8_t seen[IMG_H][IMG_W];
@@ -210,8 +222,8 @@ static void search_zebra_mask(void)
                 previous = white;
             }
         }
-        if(blocks >= 8) { run++; continue; }
-        if(run >= 3)
+        if(blocks >= 8) { run++; continue; }  // 单行白块数下限
+        if(run >= 3)  // 连续满足条件的行数下限
             for(int r = row-run; r < row; r++)
                 for(int c = first[r]; c <= last[r]; c++)
                 {
@@ -403,7 +415,11 @@ void Search()
     search_curve_mid();
 }
 
-// Detect a local inward notch against a straight opposite boundary.
+/**
+ * @brief 障碍块补线：在直道对侧边界平直的前提下，检测单侧边沿的局部内凹缺口并重构中线。
+ * @note 以一侧边沿向外的台阶作为障碍块外沿，沿内角平滑过渡绕过障碍，
+ *       校验白色区域连通性后输出新边界与中线。
+ */
 static bool search_obstacle_mid(void)
 {
     int count = MIN(IMG_H, MIN(edge_num_l, edge_num_r));
@@ -412,10 +428,10 @@ static bool search_obstacle_mid(void)
     {
         const ImagePoint *edge = side == 0 ? edge_l : edge_r;
         const ImagePoint *other = side == 0 ? edge_r : edge_l;
-        int outward = side == 0 ? -1 : 1;
+        int outward = side == 0 ? -1 : 1;  // 向外方向符号：左侧为 -1，右侧为 +1
         for(int release = 3; release + 5 < count; release++)
         {
-            // The far inner corner precedes an outward step back to the lane.
+            // 远侧内角之后，边沿以向外台阶回到正常赛道。
             if(outward * (edge[release].y - edge[release - 1].y) < 3) continue;
             int landing = release;
             while(landing + 6 < count && landing < release + 3 &&
@@ -458,7 +474,7 @@ static bool search_obstacle_mid(void)
             if(!stable) continue;
 
             static int boundary[IMG_H];
-            const int blend = MAX(12, IMG_H / 4);
+            const int blend = MAX(12, IMG_H / 4);  // 障碍内界与正常边界的过渡平滑宽度
             int trim = upper - lower >= 8 ? 2 : 0;
             float inner_slope = (float)(edge[upper - trim].y - edge[lower + trim].y) /
                                 (upper - lower - 2 * trim);
@@ -475,7 +491,7 @@ static bool search_obstacle_mid(void)
                 float t = MIN(1.0f, (float)distance / blend);
                 float weight = 1 - t * t * (3 - 2 * t);
                 float value = edge[j].y + weight * (inner - edge[j].y);
-                // Stay inside the measured white interval, including its corners.
+                // 保持在实测白色区间内，含两端角点。
                 int col = (int)floorf(value + 0.5f);
                 boundary[j] = side == 0 ? MAX(edge[j].y, col) : MIN(edge[j].y, col);
             }
@@ -521,11 +537,11 @@ static bool search_obstacle_mid(void)
     return false;
 }
 
-// Find the start of an outward jump, before the horizontal cross arm.
+// 在水平交叉臂之前，寻找边沿向外跳变的起点。
 static int search_cross_lower(const int *edge, int count, int direction)
 {
-    const int span = MAX(3, IMG_H / 32);
-    const int jump = MAX(5, IMG_W / 32);
+    const int span = MAX(3, IMG_H / 32);  // 跳变检测窗口，按图像高度缩放
+    const int jump = MAX(5, IMG_W / 32);  // 判定跳变的最小位移，按图像宽度缩放
     for(int i = 1; i + span + 1 < count; i++)
     {
         int change = direction * (edge[i + span] - edge[i]);
@@ -535,7 +551,7 @@ static int search_cross_lower(const int *edge, int count, int direction)
         }
         int before = MAX(0, i - span - 2);
         if(abs(edge[i] - edge[before]) > 2 * (i - before)) continue;
-        // Reject isolated dark/bright pixels that immediately reverse the jump.
+        // 排除跳变后立即反向的孤立明暗像素。
         if(direction * (edge[i + span + 1] - edge[i]) < jump)
         {
             continue;
@@ -545,11 +561,11 @@ static int search_cross_lower(const int *edge, int count, int direction)
     return -1;
 }
 
-// The upper corner is where the inward jump ends and the exit edge resumes.
+// 上角点位于向内跳变结束、出口边沿恢复之处。
 static int search_cross_upper(const int *edge, int count, int begin, int direction)
 {
-    const int span = MAX(3, IMG_H / 32);
-    const int jump = MAX(5, IMG_W / 32);
+    const int span = MAX(3, IMG_H / 32);  // 跳变检测窗口，按图像高度缩放
+    const int jump = MAX(5, IMG_W / 32);  // 判定跳变的最小位移，按图像宽度缩放
     for(int i = MAX(span, begin); i + 2 < count; i++)
     {
         int change = direction * (edge[i] - edge[i - span]);
@@ -598,7 +614,7 @@ static bool search_save_crossroad(const int *row_l, const int *row_r, int row_nu
         int mid = (left + right) / 2;
         left = MAX(0, MIN(IMG_W - 1, left));
         right = MAX(0, MIN(IMG_W - 1, right));
-        // Raster rounding can place a point one pixel outside the measured lane.
+        // 栅格化取整可能使点落在实测车道外一个像素。
         for(int n = 0; n < 3 && left < right && !IS_WHITE(line, left); n++) left++;
         for(int n = 0; n < 3 && right > left && !IS_WHITE(line, right); n++) right--;
         if(mid < 0 || mid >= IMG_W || right - left < MAX(6, IMG_W / 20) ||
@@ -607,7 +623,7 @@ static bool search_save_crossroad(const int *row_l, const int *row_r, int row_nu
             if(line <= MAX(left_up.x, right_up.x)) return false;
             break;
         }
-        // Do not follow a second branch or a distant island after the exit.
+        // 出口之后不再跟随第二条岔路或远处的孤立白块。
         if(line > MAX(left_up.x, right_up.x) && new_num > 0 &&
            (abs(left - new_l[new_num - 1].y) > 3 ||
             abs(right - new_r[new_num - 1].y) > 3))
@@ -632,8 +648,9 @@ static bool search_save_crossroad(const int *row_l, const int *row_r, int row_nu
 }
 
 /**
- * @brief Connect independently measured corners; extrapolate a missing lower
- * corner using the same side's exit tangent. Rows increase away from the car.
+ * @brief 十字路口补线：连接左右两侧独立测得的上下角点，缺失的下角点用同侧出口切线外推。
+ * @note 行号从底部向上递增；检测边沿向外的跳变确定上下角点，
+ *       在宽阔白色区域内保持来向航向延伸，最终连接角点生成过十字的中线。
  */
 static bool search_crossroad_mid(void)
 {
@@ -653,16 +670,16 @@ static bool search_crossroad_mid(void)
     }
     int lower_l = search_cross_lower(smooth_l, count, -1);
     int lower_r = search_cross_lower(smooth_r, count, 1);
-    const int margin = MAX(2, IMG_W / 80);
-    // When starting inside one crossing, a later widening belongs to the next
-    // feature. It cannot supply a lower corner for the crossing under the car.
+    const int margin = MAX(2, IMG_W / 80);  // 近边界裁切判定余量
+    // 从十字内部起始时，后续加宽属于下一处特征，不能为车身下方的十字提供下角点。
+
     int first_up_l = search_cross_upper(smooth_l, count, 3, 1);
     int first_up_r = search_cross_upper(smooth_r, count, 3, -1);
     bool inside_l = row_l[0] <= margin && first_up_l >= 0 && (lower_l < 0 || first_up_l < lower_l);
     bool inside_r = row_r[0] >= IMG_W - 1 - margin && first_up_r >= 0 && (lower_r < 0 || first_up_r < lower_r);
     if(inside_l && (inside_r || lower_r < 0 || lower_r < first_up_l)) lower_l = -1;
     if(inside_r && (inside_l || lower_l < 0 || lower_l < first_up_r)) lower_r = -1;
-    // A missing lower corner requires an actually clipped near boundary.
+    // 下角点缺失时，要求近端边界确实被图像裁切。
     if((lower_l < 0 && row_l[0] > margin) ||
        (lower_r < 0 && row_r[0] < IMG_W - 1 - margin))
     {
@@ -683,8 +700,7 @@ static bool search_crossroad_mid(void)
         slope = ((row_l[near_line] + row_r[near_line]) -
                  (row_l[base] + row_r[base])) * 0.5f / (near_line - base);
     }
-    // Hold the incoming heading across the wide white band. Its midpoint is
-    // not a lane center and must not select a different white block above it.
+    // 在宽阔白色区域内保持来向航向；其横截面中点不是车道中心，不得选取上方的其他白块。
     int tracked = near_line;
     for(int line = near_line; line < IMG_H; line++)
     {
@@ -710,7 +726,7 @@ static bool search_crossroad_mid(void)
     {
         return false;
     }
-    // Both sides must open out across an overlapping cross arm.
+    // 两侧必须在重叠的交叉臂范围内同时向外展开。
     if(MAX(lower_l, lower_r) + 2 >= MIN(upper_l, upper_r)) return false;
     ImagePoint low_l, low_r, up_l, up_r;
     up_l.x = upper_l; up_l.y = row_l[upper_l];
@@ -728,7 +744,7 @@ static bool search_crossroad_mid(void)
         else
         {
             int end = MIN(count - 1, upper + MAX(4, IMG_H / 16));
-            // Fit only the local exit segment, before a far bend or island.
+            // 仅拟合局部出口段，避免远处的弯道或孤立白块干扰。
             while(end > upper + 2 && abs(row[end] - row[upper]) > 2 * (end - upper)) end--;
             float outward = (float)(row[end] - row[upper]) / (end - upper);
             if((side == 0 && outward < 0) || (side == 1 && outward > 0)) return false;
@@ -790,7 +806,7 @@ static bool search_near_mid(void)
             if(!valid[i]) { i++; continue; }
             int begin = i;
             while(i < row_num && valid[i]) i++;
-            // A one/two-row dark speck at the frame is not a recovered edge.
+            // 画面边缘一两行的暗点不算恢复的边沿。
             if(i - begin < 3 && begin > 0 && i < row_num)
                 for(int j = begin; j < i; j++) valid[j] = false;
         }
@@ -863,8 +879,7 @@ static bool search_near_mid(void)
         modes[mid_point_num] = mode;
         mid_point_num++;
     }
-    // Smooth pixel noise, then bridge each mode switch on both sides. Limiting
-    // Hermite endpoint slopes avoids the reverse hook from a one-sided decay.
+    // 平滑像素噪声后，在两侧衔接各模式切换点；限制 Hermite 端点斜率可避免单边衰减造成的反向弯钩。
     static float smooth[MAX_MID_POINT_NUM];
     static int candidate[MAX_MID_POINT_NUM];
     for(int i = 0; i < mid_point_num; i++)
@@ -885,7 +900,7 @@ static bool search_near_mid(void)
     {
         if(modes[i] == modes[i - 1]) continue;
         int begin = MAX(0, i - radius), end = MIN(mid_point_num - 1, i + radius);
-        // Do not reach across another mode switch while fitting the tangents.
+        // 拟合切线时不得跨越另一处模式切换。
         for(int j = i - 1; j > begin; j--)
             if(modes[j] != modes[j - 1]) { begin = j; break; }
         for(int j = i + 1; j < end; j++)
@@ -1124,7 +1139,9 @@ static void search_save_mid(const SearchPoint *points, int point_num)
 }
 
 /**
- * @brief 弯道优化模块，读取原搜线结果，只更新边界点和中线点。
+ * @brief 弯道补线：识别急弯，近段按行、远段按列搜索真实边界，并以三次贝塞尔曲线拟合。
+ * @note 通过邻域连通搜索确定赛道区域，在过渡区域拟合曲线并迭代修正控制点；
+ *       远弯证据不足时保留单边补偿结果，单边缺失时由 search_near_mid 补偿。
  */
 static void search_curve_mid(void)
 {
@@ -1149,10 +1166,10 @@ static void search_curve_mid(void)
     }
 
     // 参数按图像尺寸缩放：窗口用于趋势确认，位移用于排除一两个像素的抖动。
-    const int window = MAX(3, IMG_H / 25);
-    const int turn_window = 3 * window;
-    const int turn_change = MAX(2, IMG_W / 80);
-    const int column_min = MAX(5, IMG_W / 25);
+    const int window = MAX(3, IMG_H / 25);  // 趋势确认窗口，按图像高度缩放
+    const int turn_window = 3 * window;     // 弯道检测窗口
+    const int turn_change = MAX(2, IMG_W / 80);  // 排除单像素抖动的最小位移
+    const int column_min = MAX(5, IMG_W / 25);   // 远段确认所需的最少连续列数
     int turn_line = -1;
     int turn_direction = 0; // 1 为右弯，-1 为左弯
     for(int i = turn_window; i + turn_window < row_num; i++)
