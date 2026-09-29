@@ -55,6 +55,7 @@ static bool search_near_mid(void);  // 单边缺失时，按直道参考半宽�
 static bool search_crossroad_mid(void); // 十字路口补线模块
 static int search_median(int a, int b, int c);
 static bool search_near_valid = false;
+static bool search_obstacle_mid(void);
 
 /**
  * @brief 图像处理主函数。
@@ -211,6 +212,7 @@ void Search()
         mid_points[i].x = edge_l[i].x;
         mid_points[i].y = (edge_l[i].y + edge_r[i].y) / 2;
     }
+    if(search_obstacle_mid()) return;
     // 十字路口补线：四角完整时连接上下角点；车身进入十字后，从上角向外延伸。
     if(search_crossroad_mid())
     {
@@ -220,6 +222,124 @@ void Search()
     search_near_valid = search_near_mid();
     // 弯道优化：近段按行、远段按列，在过渡区域拟合曲线。
     search_curve_mid();
+}
+
+// Detect a local inward notch against a straight opposite boundary.
+static bool search_obstacle_mid(void)
+{
+    int count = MIN(IMG_H, MIN(edge_num_l, edge_num_r));
+    if(count < 12) return false;
+    for(int side = 0; side < 2; side++)
+    {
+        const ImagePoint *edge = side == 0 ? edge_l : edge_r;
+        const ImagePoint *other = side == 0 ? edge_r : edge_l;
+        int outward = side == 0 ? -1 : 1;
+        for(int release = 3; release + 5 < count; release++)
+        {
+            // The far inner corner precedes an outward step back to the lane.
+            if(outward * (edge[release].y - edge[release - 1].y) < 3) continue;
+            int landing = release;
+            while(landing + 6 < count && landing < release + 3 &&
+                  outward * (edge[landing + 1].y - edge[landing].y) > 0) landing++;
+            int fit_end = landing + 5;
+            float slope = (edge[fit_end].y - edge[landing].y) / 5.0f;
+            if(outward * slope > 0.2f || outward * slope < -2.0f) continue;
+            bool stable = true;
+            for(int j = landing; j <= fit_end; j++)
+            {
+                float predicted = edge[landing].y + slope * (j - landing);
+                if(fabsf(edge[j].y - predicted) > 2 ||
+                   edge[j].y <= 0 || edge[j].y >= IMG_W - 1) stable = false;
+            }
+            if(!stable) continue;
+            int upper = release - 1, lower = upper;
+            while(lower > 0)
+            {
+                float normal = edge[landing].y + slope * (lower - 1 - landing);
+                if(outward * (normal - edge[lower - 1].y) < 3) break;
+                lower--;
+            }
+            for(int j = MAX(1, lower); j < upper; j++)
+                if(outward * (edge[j - 1].y - edge[j].y) >= 5) { lower = j; break; }
+            if(lower > 0)
+                while(lower < upper && outward * (edge[lower - 1].y - edge[lower].y) < 3) lower++;
+            if(upper - lower < 2 || upper - lower > IMG_H * 3 / 4) continue;
+            float near_normal = edge[landing].y + slope * (lower - landing);
+            if(outward * (near_normal - edge[lower].y) < 5) continue;
+            if(lower > 0 && outward * (edge[lower - 1].y - edge[lower].y) < 3) continue;
+            int begin = MAX(0, lower - 8), end = fit_end;
+            float other_slope = (float)(other[end].y - other[begin].y) / (end - begin);
+            if(outward * other_slope < 0 || outward * other_slope > 2) continue;
+            for(int j = begin; j <= end; j++)
+            {
+                float expected = other[begin].y + other_slope * (j - begin);
+                if(other[j].y <= 0 || other[j].y >= IMG_W - 1 ||
+                   fabsf(other[j].y - expected) > 3) stable = false;
+            }
+            if(!stable) continue;
+
+            static int boundary[IMG_H];
+            const int blend = MAX(12, IMG_H / 4);
+            int trim = upper - lower >= 8 ? 2 : 0;
+            float inner_slope = (float)(edge[upper - trim].y - edge[lower + trim].y) /
+                                (upper - lower - 2 * trim);
+            float intercept = edge[lower].y;
+            for(int j = lower; j <= upper; j++)
+            {
+                float value = edge[j].y - inner_slope * (j - lower);
+                intercept = side == 0 ? MAX(intercept, value) : MIN(intercept, value);
+            }
+            for(int j = 0; j < count; j++)
+            {
+                float inner = intercept + inner_slope * (j - lower);
+                int distance = j > upper ? j - upper : 0;
+                float t = MIN(1.0f, (float)distance / blend);
+                float weight = 1 - t * t * (3 - 2 * t);
+                float value = edge[j].y + weight * (inner - edge[j].y);
+                // Stay inside the measured white interval, including its corners.
+                int col = (int)floorf(value + 0.5f);
+                boundary[j] = side == 0 ? MAX(edge[j].y, col) : MIN(edge[j].y, col);
+            }
+            static ImagePoint left[MAX_EDGE_POINT_NUM], right[MAX_EDGE_POINT_NUM];
+            static ImagePoint middle[MAX_MID_POINT_NUM];
+            int size = 0, limit = MIN(count, MIN(MAX_EDGE_POINT_NUM, MAX_MID_POINT_NUM));
+            for(int j = 0; j < limit; j++)
+            {
+                int l = side == 0 ? boundary[j] : edge_l[j].y;
+                int r = side == 1 ? boundary[j] : edge_r[j].y;
+                int mid = (l + r) / 2;
+                if(l < 0 || r >= IMG_W || r - l < 8 ||
+                   !IS_WHITE(j, l) || !IS_WHITE(j, r) || !IS_WHITE(j, mid)) break;
+                if(j > release && size > 0 &&
+                   (abs(l - left[size - 1].y) > 3 || abs(r - right[size - 1].y) > 3)) break;
+                bool white = true;
+                if(size > 0)
+                {
+                    int old = middle[size - 1].y;
+                    int steps = MAX(3, 3 * abs(mid - old));
+                    for(int k = 0; k <= steps; k++)
+                    {
+                        float t = (float)k / steps;
+                        int row = (int)floorf(j - 1 + t + 0.5f);
+                        int col = (int)floorf(old + t * (mid - old) + 0.5f);
+                        if(!IS_WHITE(row, col)) { white = false; break; }
+                    }
+                }
+                if(!white) break;
+                left[size].x = right[size].x = middle[size].x = j;
+                left[size].y = l; right[size].y = r; middle[size].y = mid;
+                size++;
+            }
+            if(size <= upper) continue;
+            for(int j = 0; j < size; j++)
+            {
+                edge_l[j] = left[j]; edge_r[j] = right[j]; mid_points[j] = middle[j];
+            }
+            edge_num_l = edge_num_r = mid_point_num = size;
+            return true;
+        }
+    }
+    return false;
 }
 
 // Find the start of an outward jump, before the horizontal cross arm.
