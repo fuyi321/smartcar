@@ -57,6 +57,96 @@ static int search_median(int a, int b, int c);
 static bool search_near_valid = false;
 static bool search_obstacle_mid(void);
 
+static uint8_t target_mask[IMG_H][IMG_W]; // 仅供搜线使用，不修改原始灰度图
+static bool target_detected = false;
+
+// 靶环的黑色部分在赛道几何计算中视作白色，避免后续弯道补线再次截断。
+#undef IS_WHITE
+#define IS_WHITE(x, y) (IMG[(x)][(y)] > binary_threshold || target_mask[(x)][(y)])
+
+static int target_flood(int row, int col, bool white, uint8_t seen[IMG_H][IMG_W],
+                        int *queue, bool &touches_border)
+{
+    int head = 0, count = 1;
+    queue[0] = row * IMG_W + col;
+    seen[row][col] = 1;
+    touches_border = false;
+    while(head < count)
+    {
+        int pos = queue[head++], x = pos / IMG_W, y = pos % IMG_W;
+        if(x == 0 || x == IMG_H - 1 || y == 0 || y == IMG_W - 1)
+            touches_border = true;
+        for(int dx = -1; dx <= 1; dx++)
+            for(int dy = -1; dy <= 1; dy++)
+            {
+                int nx = x + dx, ny = y + dy;
+                if(nx < 0 || nx >= IMG_H || ny < 0 || ny >= IMG_W || seen[nx][ny]) continue;
+                if((IMG[nx][ny] > binary_threshold) != white) continue;
+                seen[nx][ny] = 1;
+                queue[count++] = nx * IMG_W + ny;
+            }
+    }
+    return count;
+}
+
+// 从内部白块出发，沿指定方向验证完整的“白 -> 黑 -> 白”。
+static int target_ray(int row, int col, int dx, int dy)
+{
+    while(row >= 0 && row < IMG_H && col >= 0 && col < IMG_W &&
+          IMG[row][col] > binary_threshold) { row += dx; col += dy; }
+    if(row < 0 || row >= IMG_H || col < 0 || col >= IMG_W) return -1;
+    int black = row * IMG_W + col;
+    while(row >= 0 && row < IMG_H && col >= 0 && col < IMG_W &&
+          IMG[row][col] <= binary_threshold) { row += dx; col += dy; }
+    return row >= 0 && row < IMG_H && col >= 0 && col < IMG_W ? black : -1;
+}
+
+static void search_target_mask(void)
+{
+    static uint8_t white_seen[IMG_H][IMG_W], black_seen[IMG_H][IMG_W];
+    static int queue[IMG_H * IMG_W];
+    memset(target_mask, 0, sizeof(target_mask));
+    memset(white_seen, 0, sizeof(white_seen));
+    target_detected = false;
+    for(int row = 0; row < IMG_H; row++)
+        for(int col = 0; col < IMG_W; col++)
+        {
+            if(white_seen[row][col] || IMG[row][col] <= binary_threshold) continue;
+            bool border;
+            int count = target_flood(row, col, true, white_seen, queue, border);
+            // 内部白块必须闭合；开口环及与图像外部相通的白块不确认。
+            if(border || count < 3) continue;
+            int min_x = IMG_H, max_x = 0, min_y = IMG_W, max_y = 0;
+            for(int i = 0; i < count; i++)
+            {
+                int x = queue[i] / IMG_W, y = queue[i] % IMG_W;
+                min_x = MIN(min_x, x); max_x = MAX(max_x, x);
+                min_y = MIN(min_y, y); max_y = MAX(max_y, y);
+            }
+            int seed = queue[0], distance = IMG_H + IMG_W;
+            for(int i = 0; i < count; i++)
+            {
+                int d = abs(queue[i] / IMG_W - (min_x + max_x) / 2) +
+                        abs(queue[i] % IMG_W - (min_y + max_y) / 2);
+                if(d < distance) { distance = d; seed = queue[i]; }
+            }
+            int x = seed / IMG_W, y = seed % IMG_W;
+            // 左右均穿过黑环回到外部白块，即本行局部为三个白块。
+            int rays[4] = {target_ray(x, y, 0, -1), target_ray(x, y, 0, 1),
+                           target_ray(x, y, -1, 0), target_ray(x, y, 1, 0)};
+            if(rays[0] < 0 || rays[1] < 0 || rays[2] < 0 || rays[3] < 0) continue;
+            memset(black_seen, 0, sizeof(black_seen));
+            count = target_flood(rays[0] / IMG_W, rays[0] % IMG_W, false,
+                                 black_seen, queue, border);
+            // 四个方向必须命中同一个独立黑环，不能是赛道外的黑背景。
+            if(border || !black_seen[rays[1] / IMG_W][rays[1] % IMG_W] ||
+               !black_seen[rays[2] / IMG_W][rays[2] % IMG_W] ||
+               !black_seen[rays[3] / IMG_W][rays[3] % IMG_W]) continue;
+            for(int i = 0; i < count; i++)
+                target_mask[queue[i] / IMG_W][queue[i] % IMG_W] = 1;
+        }
+}
+
 /**
  * @brief 图像处理主函数。
  */
@@ -67,6 +157,7 @@ void Search()
     我们使用联通白块法逐行向上搜索。
     */
     variable_init();
+    search_target_mask();
     int line = 0;   // 当前搜索行
     
     // 逐行向上搜索
@@ -200,6 +291,11 @@ void Search()
         }
     }
     
+    // 仅报告当前搜到的赛道内的靶环，旁侧无关白区中的环不显示标记。
+    for(int i = 0; i < MIN(edge_num_l, edge_num_r); i++)
+        for(int col = edge_l[i].y; col <= edge_r[i].y; col++)
+            if(target_mask[edge_l[i].x][col]) target_detected = true;
+
     // TODO: 斑马线识别
     // 提示: 白块段数
 
@@ -1435,6 +1531,10 @@ void Image_DrawOverlay(void)
             cv::circle(display, cv::Point(px, py), 1, blue, -1);
         }
     }
+
+    // 显示坐标直接以左上角为原点，无需进行赛道行号的上下翻转。
+    if(target_detected)
+        cv::circle(display, cv::Point(12, 12), 8, green, 2, cv::LINE_AA);
 
     g_overlay_frame = display;
 }
