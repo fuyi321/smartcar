@@ -148,12 +148,12 @@ static void search_target_mask(void)
             // 下边（靠近车头一侧）丢失时不再整体放弃，避免黑边被当作赛道边界。
             if(rays[2] < 0 && rays[3] < 0) continue;
             int width = rays[1]%IMG_W-rays[0]%IMG_W;
-            if(width < 4) continue;
+            if(width < 6) continue;
 
             memset(black_seen, 0, sizeof(black_seen));
             bool border;
             int count = target_flood(rays[0]/IMG_W, rays[0]%IMG_W, false, black_seen, queue, border);
-            if(count > IMG_H*IMG_W/8) continue;
+            if(count > IMG_H*IMG_W/12) continue;
 
             // 用黑区包围盒计算宽高，避免依赖可能丢失的纵向射线。
             int min_r = IMG_H, max_r = -1, min_c = IMG_W, max_c = -1;
@@ -167,7 +167,7 @@ static void search_target_mask(void)
             }
             int bwidth = max_c - min_c;
             int bheight = max_r - min_r;
-            if(bwidth < 4 || bheight < 3 || bwidth > bheight*6 || bheight > bwidth*3) continue;
+            if(bwidth < 6 || bheight < 4 || bwidth > bheight*6 || bheight > bwidth*3) continue;
 
             // 环闭合性：左右黑点必须在黑区内；上下黑点只校验成功的那一个。
             if(!black_seen[rays[0]/IMG_W][rays[0]%IMG_W] ||
