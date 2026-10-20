@@ -756,6 +756,220 @@ static bool search_crossroad_mid(void)
 }
 
 /**
+ * @brief 近弯输出用原始灰度判白，避免靶环/斑马线掩码把黑色像素当作中线白区。
+ */
+static bool search_near_selected_white(int x, int y)
+{
+    return x >= 0 && x < IMG_H && y >= 0 && y < IMG_W && IMG[x][y] > binary_threshold;
+}
+
+/**
+ * @brief 近弯三点二次拟合：A=底部第一行已选白段中点，B=丢边侧边框连续白竖段中点，
+ *        C=中间高度已选白段中点；三点均为插值点，拟合 y=a*x*x+b*x+c。
+ * @return 拟合并通过白区/边界/容量检查时写 mid_points 并返回 true；否则返回 false，
+ *         由调用方沿用原有半宽补偿。B 允许落在图像边框上，不向内缩。
+ */
+static bool search_near_three_point(const bool *valid_l, const bool *valid_r, int row_num)
+{
+    if(row_num < 8 || MAX_MID_POINT_NUM < 8)
+    {
+        return false;
+    }
+
+    // 找最长的单边连续丢边段；另一侧整段必须可靠，双边同丢不参与。
+    int best_len = 0, best_s = 0, best_e = 0, best_side = -1;
+    bool ambiguous = false;
+    for(int side = 0; side < 2; side++)
+    {
+        const bool *valid = side == 0 ? valid_l : valid_r;
+        const bool *other = side == 0 ? valid_r : valid_l;
+        for(int i = 0; i < row_num; )
+        {
+            if(valid[i]) { i++; continue; }
+            int s = i;
+            while(i < row_num && !valid[i]) i++;
+            int e = i - 1;
+            int length = e - s + 1;
+            if(length < 6)
+            {
+                continue; // 仅一两行偶然缺边不能触发拟合。
+            }
+            bool other_ok = true;
+            for(int j = s; j <= e; j++)
+            {
+                if(!other[j]) { other_ok = false; break; }
+            }
+            if(!other_ok)
+            {
+                continue;
+            }
+            if(length > best_len)
+            {
+                best_len = length;
+                best_s = s;
+                best_e = e;
+                best_side = side;
+                ambiguous = false;
+            }
+            else if(length == best_len)
+            {
+                ambiguous = true; // 两侧等长时无法确定出口，交给安全回退。
+            }
+        }
+    }
+    // 底部短暂的另一侧裁切通常明显短于真实弯道出口，最长段优先；
+    // 等长歧义或最长段太短时不硬凑。
+    if(best_side < 0 || best_len < 6 || ambiguous)
+    {
+        return false;
+    }
+
+    // B：丢边侧边框上、当前已选赛道连续白竖段的可见中点。
+    const ImagePoint *lost_edge = best_side == 0 ? edge_l : edge_r;
+    int bx = (best_s + best_e) / 2;
+    int by = best_side == 0 ? 0 : IMG_W - 1;
+    bool touches = best_side == 0 ? (lost_edge[bx].y == 0) : (lost_edge[bx].y == IMG_W - 1);
+    if(!touches || !search_near_selected_white(bx, by))
+    {
+        // 掩码可去掉一两行假恢复；若中点恰好落在那行黑像素上，吸附到段内最近的
+        // 真实边框白行，仍保持 B 在边框上且属于已选赛道。
+        int found = -1, found_dist = IMG_H + 1;
+        for(int r = best_s; r <= best_e; r++)
+        {
+            bool touch = best_side == 0 ? (lost_edge[r].y == 0) : (lost_edge[r].y == IMG_W - 1);
+            if(!touch || !search_near_selected_white(r, by))
+            {
+                continue;
+            }
+            int dist = abs(r - bx);
+            if(dist < found_dist || (dist == found_dist && r < found))
+            {
+                found = r;
+                found_dist = dist;
+            }
+        }
+        if(found < 0)
+        {
+            return false;
+        }
+        bx = found;
+    }
+
+    // A：第0行已选白段中点，不使用直道半宽外推。
+    float ay = (edge_l[0].y + edge_r[0].y) * 0.5f;
+    int ayi = (int)floorf(ay + 0.5f);
+    if(ayi < 0 || ayi >= IMG_W || !search_near_selected_white(0, ayi))
+    {
+        return false;
+    }
+
+    // C：A、B 中间高度；半行高度用邻行白段边界线性插值，保持左右镜像对称。
+    float cx = bx * 0.5f;
+    int c0 = (int)floorf(cx);
+    int c1 = (int)ceilf(cx);
+    if(c0 < 0 || c1 >= row_num)
+    {
+        return false;
+    }
+    float lc = (edge_l[c0].y + edge_l[c1].y) * 0.5f;
+    float rc = (edge_r[c0].y + edge_r[c1].y) * 0.5f;
+    float cy = (lc + rc) * 0.5f;
+    int c0y = (edge_l[c0].y + edge_r[c0].y) / 2;
+    int c1y = (edge_l[c1].y + edge_r[c1].y) / 2;
+    if(!search_near_selected_white(c0, c0y) || !search_near_selected_white(c1, c1y))
+    {
+        return false;
+    }
+
+    // C 在 A->B 弦上的无量纲位置 q=(C.y-A.y)/(B.y-A.y)。
+    // q 落在 [0.25, 0.75] 时，二次曲线起末端朝向 B 的纵向增量同号，
+    // 避免起点先向弯外摆；只把原始观测 C.y 投影到最近可行值，C.x 与 B 不变。
+    float chord = (float)by - ay;
+    if(fabsf(chord) < 1.0f)
+    {
+        return false;
+    }
+    float qlo = ay + chord * 0.25f;
+    float qhi = ay + chord * 0.75f;
+    if(qlo > qhi)
+    {
+        float swap = qlo;
+        qlo = qhi;
+        qhi = swap;
+    }
+    if(cy < qlo) cy = qlo;
+    if(cy > qhi) cy = qhi;
+
+    // x 坐标互异是必要条件；B 太短或三点退化时保持原有安全回退。
+    if(bx < 8 || cx < 3.0f || (bx - cx) < 3.0f)
+    {
+        return false;
+    }
+    if(bx + 1 > MAX_MID_POINT_NUM)
+    {
+        return false;
+    }
+
+    // y = a*x*x + b*x + c；A.x=0，故 c=A.y，再代入 C、B 解 a、b。
+    float c = ay;
+    float dyc = cy - c;
+    float dyb = (float)by - c;
+    float den = cx * (float)bx * (cx - (float)bx);
+    if(fabsf(den) < 0.001f)
+    {
+        return false;
+    }
+    float a = (dyc * (float)bx - dyb * cx) / den;
+    float b = (dyc - a * cx * cx) / cx;
+
+    static int curve_y[IMG_H];
+    int count = 0;
+    int direction = by > ay ? 1 : -1;
+    curve_y[count++] = ayi;
+    for(int x = 1; x <= bx; x++)
+    {
+        float y = a * (float)x * (float)x + b * (float)x + c;
+        int yi = (int)floorf(y + 0.5f);
+        if(yi < 0 || yi >= IMG_W || !search_near_selected_white(x, yi))
+        {
+            return false;
+        }
+        // 整数输出及相邻线段都必须在白区内，不能跨真实黑色边线。
+        int previous = curve_y[count - 1];
+        int dx = 1, dy = yi - previous;
+        if(dy * direction < 0)
+        {
+            return false; // 浮点/取整误差不得造成朝向 B 的反向增量。
+        }
+        int steps = MAX(2, (int)ceilf(3.0f * sqrtf((float)(dx * dx + dy * dy))));
+        for(int j = 1; j <= steps; j++)
+        {
+            float t = (float)j / steps;
+            int sx = (int)floorf((float)(x - 1) + t * dx + 0.5f);
+            int sy = (int)floorf((float)previous + t * dy + 0.5f);
+            if(!search_near_selected_white(sx, sy))
+            {
+                return false;
+            }
+        }
+        curve_y[count++] = yi;
+    }
+    // B 是三点插值端点，浮点误差超过半像素说明拟合退化。
+    if(count != bx + 1 || curve_y[count - 1] != by)
+    {
+        return false;
+    }
+
+    mid_point_num = count;
+    for(int i = 0; i < count; i++)
+    {
+        mid_points[i].x = i;
+        mid_points[i].y = curve_y[i];
+    }
+    return true;
+}
+
+/**
  * @brief 单边缺失时，用对应行的参考半宽估计引导点。
  * @note 参考图为 160x97，行号从底部向上；相机位置或 ROI 改变后必须重新标定。
  */
@@ -810,6 +1024,12 @@ static bool search_near_mid(void)
             if(i - begin < 3 && begin > 0 && i < row_num)
                 for(int j = begin; j < i; j++) valid[j] = false;
         }
+    }
+    // 用户确认的三点二次拟合：A=第0行白段中点，B=丢边侧边框白竖段中点，
+    // C=中间高度白段中点。成功时直接输出，失败则沿用原有半宽补偿。
+    if(search_near_three_point(valid_l, valid_r, row_num))
+    {
+        return true;
     }
     for(int i = 0; i < row_num && mid_point_num < MAX_MID_POINT_NUM; i++)
     {
