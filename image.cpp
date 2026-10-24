@@ -59,9 +59,13 @@ static bool search_obstacle_mid(void);
 
 static uint8_t target_mask[IMG_H][IMG_W]; // 仅供搜线使用，不修改原始灰度图
 static bool target_detected = false;
+static bool target_mask_present = false; // 当前帧存在可用于补线的圆环掩膜
 static uint8_t element_white[IMG_H][IMG_W];
 static uint8_t zebra_mask[IMG_H][IMG_W];
 static bool zebra_detected = false;
+// Only the reporting flag is debounced; geometry masks always use this frame.
+static unsigned target_confirm_frames = 0;
+static const unsigned TARGET_CONFIRM_FRAMES = 3;
 
 // 全图 OTSU 保留赛道边界；局部均值阈值单独保留浅色靶环的纹理。
 static void prepare_element_binary(void)
@@ -124,6 +128,143 @@ static int target_ray(int row, int col, int dx, int dy)
     return row >= 0 && row < IMG_H && col >= 0 && col < IMG_W ? black : -1;
 }
 
+struct TargetRaySpan
+{
+    int black_row;
+    int black_col;
+    int outer_row;
+    int outer_col;
+    int black_length;
+};
+
+// 圆环黑线受反光、磨损或二值化影响时可能断开，不能只依赖黑色连通域。
+// 这里记录从中心白区出发的一条“白 -> 黑 -> 外侧白”完整射线。
+static bool target_ray_span(int row, int col, int dx, int dy, TargetRaySpan &span)
+{
+    while(row >= 0 && row < IMG_H && col >= 0 && col < IMG_W &&
+          element_white[row][col])
+    {
+        row += dx;
+        col += dy;
+    }
+    if(row < 0 || row >= IMG_H || col < 0 || col >= IMG_W)
+    {
+        return false;
+    }
+
+    span.black_row = row;
+    span.black_col = col;
+    span.black_length = 0;
+    while(row >= 0 && row < IMG_H && col >= 0 && col < IMG_W &&
+          !element_white[row][col])
+    {
+        span.black_length++;
+        row += dx;
+        col += dy;
+    }
+    if(row < 0 || row >= IMG_H || col < 0 || col >= IMG_W)
+    {
+        return false;
+    }
+
+    span.outer_row = row;
+    span.outer_col = col;
+    return span.black_length > 0;
+}
+
+/**
+ * @brief 圆环备用补线：允许环形黑线存在小断口，但四个方向都必须满足白黑白结构。
+ * @note 只把椭圆外框内的非白像素加入掩膜，避免把圆环旁边的赛道外黑区填白。
+ */
+static void search_target_ray_fallback(void)
+{
+    for(int row = 1; row < IMG_H - 1; row++)
+        for(int col = 1; col < IMG_W - 1; )
+        {
+            if(!element_white[row][col])
+            {
+                col++;
+                continue;
+            }
+
+            int begin = col;
+            while(col + 1 < IMG_W && element_white[row][col + 1])
+            {
+                col++;
+            }
+            int end = col++;
+            if(end - begin < 2)
+            {
+                continue;
+            }
+
+            int center_col = (begin + end) / 2;
+            TargetRaySpan ray_l, ray_r, ray_near, ray_far;
+            if(!target_ray_span(row, center_col, 0, -1, ray_l) ||
+               !target_ray_span(row, center_col, 0, 1, ray_r) ||
+               !target_ray_span(row, center_col, -1, 0, ray_near) ||
+               !target_ray_span(row, center_col, 1, 0, ray_far))
+            {
+                continue;
+            }
+
+            int inner_left = center_col - ray_l.black_col;
+            int inner_right = ray_r.black_col - center_col;
+            int inner_near = row - ray_near.black_row;
+            int inner_far = ray_far.black_row - row;
+            if(inner_left < 2 || inner_right < 2 || inner_near < 2 || inner_far < 2 ||
+               MAX(inner_left, inner_right) > 3 * MIN(inner_left, inner_right) + 2 ||
+               MAX(inner_near, inner_far) > 3 * MIN(inner_near, inner_far) + 2)
+            {
+                continue;
+            }
+
+            int left = ray_l.outer_col;
+            int right = ray_r.outer_col;
+            int near_row = ray_near.outer_row;
+            int far_row = ray_far.outer_row;
+            int width = right - left + 1;
+            int height = far_row - near_row + 1;
+            if(width < 8 || height < 6 || width > IMG_W / 2 || height > IMG_H / 2 ||
+               width > 3 * height || height > 3 * width)
+            {
+                continue;
+            }
+
+            // 黑线不能厚到接近半径，否则更像障碍块或赛道外区域。
+            int max_stroke = MAX(MAX(ray_l.black_length, ray_r.black_length),
+                                 MAX(ray_near.black_length, ray_far.black_length));
+            if(max_stroke * 3 >= MIN(width, height) * 2)
+            {
+                continue;
+            }
+
+            int center_x2 = near_row + far_row;
+            int center_y2 = left + right;
+            long long width2 = (long long)width * width;
+            long long height2 = (long long)height * height;
+            int masked = 0;
+            for(int r = near_row; r <= far_row; r++)
+                for(int c = left; c <= right; c++)
+                {
+                    long long nx = 2LL * c - center_y2;
+                    long long ny = 2LL * r - center_x2;
+                    if(nx * nx * height2 + ny * ny * width2 <= width2 * height2 &&
+                       !element_white[r][c])
+                    {
+                        target_mask[r][c] = 1;
+                        masked++;
+                    }
+                }
+
+            if(masked >= 8)
+            {
+                target_mask_present = true;
+                return; // 一帧只处理一个赛道内圆环候选，避免远处纹理误补线。
+            }
+        }
+}
+
 /**
  * @brief 靶环识别补线：检测赛道内的黑白黑三层圆环结构，并将黑色环带写入掩膜。
  * @note 黑色环带在赛道几何计算中视作白色，避免后续补线在环带处截断；
@@ -136,6 +277,7 @@ static void search_target_mask(void)
     static int queue[IMG_H * IMG_W];
     memset(target_mask, 0, sizeof(target_mask));
     target_detected = false;
+    target_mask_present = false;
     for(int row = 0; row < IMG_H; row++)
         for(int col = 1; col < IMG_W - 1; col++)
         {
@@ -158,7 +300,9 @@ static void search_target_mask(void)
 
             memset(black_seen, 0, sizeof(black_seen));
             bool border;
-            int count = target_flood(rays[0]/IMG_W, rays[0]%IMG_W, false, black_seen, queue, border);
+            // Fill actual OTSU-black pixels, not local-threshold texture halos.
+            if(IMG[rays[0]/IMG_W][rays[0]%IMG_W] > binary_threshold) continue;
+            int count = target_flood(rays[0]/IMG_W, rays[0]%IMG_W, false, black_seen, queue, border, true);
             if(count > IMG_H*IMG_W/12) continue;  // 黑区面积上限，排除大块黑色区域
 
             // 用黑区包围盒计算宽高，避免依赖可能丢失的纵向射线。
@@ -176,6 +320,10 @@ static void search_target_mask(void)
             // 黑区包围盒宽高比约束，排除细长条
             if(bwidth < 6 || bheight < 4 || bwidth > bheight*6 || bheight > bwidth*3) continue;
 
+            // A complete ring needs both vertical rays. Only bottom-clipped
+            // rings may lack the near-side ray (row zero is nearest the car).
+            if(rays[3] < 0 || (rays[2] < 0 && min_r != 0)) continue;
+
             // 环闭合性：左右黑点必须在黑区内；上下黑点只校验成功的那一个。
             if(!black_seen[rays[0]/IMG_W][rays[0]%IMG_W] ||
                !black_seen[rays[1]/IMG_W][rays[1]%IMG_W]) continue;
@@ -192,51 +340,85 @@ static void search_target_mask(void)
 
             for(int i = 0; i < count; i++)
                 target_mask[queue[i] / IMG_W][queue[i] % IMG_W] = 1;
+            target_mask_present = true;
         }
+
+    // 连通域法未覆盖完整黑环时，再用四方向白黑白结构补齐断裂的环线。
+    search_target_ray_fallback();
 }
 
-/**
- * @brief 斑马线识别补线：检测连续多行、每行至少八个白块的横纹结构并写入掩膜。
- * @note 逐行统计白块数量，对满足条件的行段做连通填充，
- *       使斑马线区域在赛道几何计算中视作白色，避免中线被截断。
- */
+// Repeated black stripes must be bounded by substantial white runs.
+// No full-row fill: every component must stay within the observed stripe band.
 static void search_zebra_mask(void)
 {
     static uint8_t seen[IMG_H][IMG_W];
-    static int queue[IMG_H*IMG_W];
-    int first[IMG_H], last[IMG_H], run = 0;
+    static int queue[IMG_H * IMG_W];
+    int first[IMG_H], last[IMG_H], max_gap[IMG_H];
+    bool candidate[IMG_H] = {};
     memset(zebra_mask, 0, sizeof(zebra_mask));
     memset(seen, 0, sizeof(seen));
     zebra_detected = false;
-    for(int row = 0; row <= IMG_H; row++)
+    const int min_white = 2;
+    const int gap_limit = MAX(4, IMG_W / 12);
+    for(int row = 0; row < IMG_H; row++)
     {
-        int blocks = 0;
-        if(row < IMG_H)
+        int previous_end = -1, gaps = 0, low = IMG_W, high = 0, begin = 0;
+        for(int col = 0; col < IMG_W; )
         {
-            bool previous = false;
-            for(int col = 0; col < IMG_W; col++)
+            if(IMG[row][col] <= binary_threshold) { col++; continue; }
+            int left = col;
+            while(col < IMG_W && IMG[row][col] > binary_threshold) col++;
+            if(col - left < min_white) continue;
+            int gap = left - previous_end - 1;
+            if(previous_end >= 0 && gap >= 1 && gap <= gap_limit)
             {
-                bool white = IMG[row][col] > binary_threshold;
-                if(white && !previous) { if(!blocks) first[row] = col; blocks++; }
-                if(white) last[row] = col;
-                previous = white;
-            }
-        }
-        if(blocks >= 8) { run++; continue; }  // 单行白块数下限
-        if(run >= 3)  // 连续满足条件的行数下限
-            for(int r = row-run; r < row; r++)
-                for(int c = first[r]; c <= last[r]; c++)
+                if(gaps == 0) begin = previous_end + 1;
+                gaps++;
+                low = MIN(low, gap); high = MAX(high, gap);
+                // Four white runs / three comparable black stripes suffice.
+                if(gaps >= 3 && high <= 3 * low && left - begin >= IMG_W / 8)
                 {
-                    zebra_mask[r][c] = 1;
-                    if(IMG[r][c] > binary_threshold || seen[r][c]) continue;
-                    bool border;
-                    int count = target_flood(r, c, false, seen, queue, border, true);
-                    if(border) continue;
-                    // 黑条有倾斜和透视，整条填充，包含不足八白块的两端行。
-                    for(int i = 0; i < count; i++)
-                        zebra_mask[queue[i]/IMG_W][queue[i]%IMG_W] = 1;
+                    candidate[row] = true;
+                    first[row] = begin; last[row] = left - 1;
+                    max_gap[row] = high;
                 }
-        run = 0;
+            }
+            else { gaps = 0; low = IMG_W; high = 0; }
+            previous_end = col - 1;
+        }
+    }
+    for(int row = 0; row < IMG_H; row++)
+    {
+        if(!candidate[row]) continue;
+        // Require a neighbouring row with the same band, rejecting isolated noise.
+        bool supported = false;
+        for(int r = MAX(0, row - 1); r <= MIN(IMG_H - 1, row + 1); r++)
+            if(r != row && candidate[r] &&
+               abs(first[r] - first[row]) <= 3 && abs(last[r] - last[row]) <= 3)
+                supported = true;
+        if(!supported) continue;
+        for(int col = first[row]; col <= last[row]; col++)
+        {
+            if(IMG[row][col] > binary_threshold || seen[row][col]) continue;
+            bool border;
+            int count = target_flood(row, col, false, seen, queue, border, true);
+            int min_r = IMG_H, max_r = -1, min_c = IMG_W, max_c = -1;
+            for(int i = 0; i < count; i++)
+            {
+                int r = queue[i] / IMG_W, c = queue[i] % IMG_W;
+                min_r = MIN(min_r, r); max_r = MAX(max_r, r);
+                min_c = MIN(min_c, c); max_c = MAX(max_c, c);
+            }
+            // Permit stripes entering the bottom of the image, never the sides
+            // or horizon. Reject components connected to the outside of the track.
+            if(max_r == IMG_H - 1 || min_c == 0 || max_c == IMG_W - 1 ||
+               (border && min_r != 0) || count < 4 ||
+               count > IMG_H * IMG_W / 12 ||
+               min_c < first[row] - 3 || max_c > last[row] + 3 ||
+               max_c - min_c + 1 > 2 * max_gap[row] + 4) continue;
+            for(int i = 0; i < count; i++)
+                zebra_mask[queue[i] / IMG_W][queue[i] % IMG_W] = 1;
+        }
     }
 }
 
@@ -250,6 +432,7 @@ void Search()
     我们使用联通白块法逐行向上搜索。
     */
     variable_init();
+    search_near_valid = false;
     prepare_element_binary();
     search_target_mask();
     search_zebra_mask();
@@ -296,6 +479,7 @@ void Search()
             if(white_block_num == 0)
             {
                 // 如果第一行没有白块，则可以判定为出界
+                target_confirm_frames = 0;
                 return;
             }
             // 找最长的白块作为第一行白块
@@ -393,6 +577,12 @@ void Search()
             if(target_mask[edge_l[i].x][col]) target_detected = true;
             if(zebra_mask[edge_l[i].x][col]) zebra_detected = true;
         }
+
+    if(target_detected)
+        target_confirm_frames = MIN(target_confirm_frames + 1, TARGET_CONFIRM_FRAMES);
+    else
+        target_confirm_frames = 0;
+    target_detected = target_confirm_frames >= TARGET_CONFIRM_FRAMES;
 
     // 赛道中线计算
     // 先按原方法计算中线；没有确认弯道时，保留该结果。
@@ -764,13 +954,140 @@ static bool search_near_selected_white(int x, int y)
 }
 
 /**
+ * @brief 区分“底部单边裁切”和“真实近弯出口”。
+ * @details 只在丢边段起始于画面底部区域时启用：
+ *          1) 有标定半宽时，用可靠边沿 +/- half_width 预测直线延续中线；
+ *             若三点拟合的边框端点 B 比该预测更靠边至少 near_margin 像素，
+ *             说明 B 是边框跳变而非真实出口，拒绝三点拟合。
+ *          2) 半宽预测越界（可见边沿+半宽已出画面）时，只有可见边沿在丢边段
+ *             近似直线、且 B 仍明显越过原行中点时才拒绝。
+ *          “底部区域”取画面高度的 1/4：更远的单边丢失仍按真实出口处理。
+ *          所有判据左右镜像使用同一公式，不引入跨帧状态。
+ */
+static bool search_near_straight_clip(const bool *valid_l, const bool *valid_r,
+                                      int row_num, int start, int end, int bx, int side,
+                                      const float *half_width)
+{
+    // 丢边起始行不高于画面高度的 1/4，才视为近处透视/偏航裁切候选。
+    const int bottom_rows = MAX(6, IMG_H / 4);
+    // B 端点到半宽直线预测的最小横向差；约画面宽度的 1/20（160 宽时为 8）。
+    const int near_margin = MAX(6, IMG_W / 20);
+    // 无半宽预测时，可见边沿在丢边段内相对直线的最大允许偏差（约 3 像素）。
+    const float edge_tol = MAX(2.0f, IMG_W / 53.0f);
+    if(side < 0 || start < 0 || end < start || start > bottom_rows ||
+       bx < start || bx > end)
+    {
+        return false;
+    }
+
+    const ImagePoint *other = side == 0 ? edge_r : edge_l;
+    const bool *other_valid = side == 0 ? valid_r : valid_l;
+    const bool *lost_valid = side == 0 ? valid_l : valid_r;
+    // 可见边沿取 B 行附近的中值，抑制单行像素噪声；不跨越丢边段。
+    int samples[5], sample_num = 0;
+    for(int r = MAX(start, bx - 2); r <= MIN(MIN(end, row_num - 1), bx + 2); r++)
+    {
+        if(other_valid[r]) samples[sample_num++] = other[r].y;
+    }
+    if(sample_num < 3)
+    {
+        return false;
+    }
+    for(int i = 1; i < sample_num; i++)
+    {
+        int value = samples[i], j = i - 1;
+        while(j >= 0 && samples[j] > value) { samples[j + 1] = samples[j]; j--; }
+        samples[j + 1] = value;
+    }
+    int other_y = samples[sample_num / 2];
+    int border = side == 0 ? 0 : IMG_W - 1;
+    int line = bx;
+
+    if(line >= 0 && line < IMG_H && half_width[line] >= 0.0f)
+    {
+        float predicted = side == 0 ? other_y - half_width[line]
+                                    : other_y + half_width[line];
+        if(predicted >= 0.0f && predicted <= (float)(IMG_W - 1))
+        {
+            float over = side == 0 ? predicted - (float)border
+                                   : (float)border - predicted;
+            if(over >= (float)near_margin)
+            {
+                return true;
+            }
+            // B 已贴在边框，且其上方几行恢复可靠双边、半宽预测仍在画面内：
+            // 说明赛道并没有从边框“出口”，只是直线继续延伸，仍拒绝 B 拟合。
+            if(over >= 0.0f)
+            {
+                int recovered = 0;
+                for(int r = end + 1; r <= MIN(row_num - 1, end + 6); r++)
+                {
+                    if(!lost_valid[r] || !other_valid[r] || half_width[r] < 0.0f) break;
+                    float next = side == 0 ? other[r].y - half_width[r]
+                                           : other[r].y + half_width[r];
+                    if(next < 0.0f || next > (float)(IMG_W - 1)) break;
+                    recovered++;
+                }
+                if(recovered >= 3)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    // 半宽不可用或预测越界：要求 B 明显越过原行中点，且可见边沿近似直线，
+    // 才认定该段是直线延伸而不是真实弯道的内切趋势。
+    int original = (edge_l[bx].y + edge_r[bx].y) / 2;
+    float over = side == 0 ? (float)original - (float)border
+                           : (float)border - (float)original;
+    if(over < (float)near_margin)
+    {
+        return false;
+    }
+    double sum_x = 0, sum_y = 0, sum_xx = 0, sum_xy = 0;
+    int fit_num = 0;
+    for(int r = start; r <= end; r++)
+    {
+        if(!other_valid[r]) continue;
+        sum_x += r;
+        sum_y += other[r].y;
+        sum_xx += (double)r * r;
+        sum_xy += (double)r * other[r].y;
+        fit_num++;
+    }
+    if(fit_num < 6)
+    {
+        return false;
+    }
+    double denominator = fit_num * sum_xx - sum_x * sum_x;
+    if(fabs(denominator) < 0.001)
+    {
+        return false;
+    }
+    double slope = (fit_num * sum_xy - sum_x * sum_y) / denominator;
+    double intercept = (sum_y - slope * sum_x) / fit_num;
+    double max_error = 0;
+    for(int r = start; r <= end; r++)
+    {
+        if(!other_valid[r]) continue;
+        double error = fabs((double)other[r].y - (slope * r + intercept));
+        if(error > max_error) max_error = error;
+    }
+    return max_error <= (double)edge_tol;
+}
+
+/**
  * @brief 近弯三点二次拟合：A=底部第一行已选白段中点，B=丢边侧边框连续白竖段中点，
  *        C=中间高度已选白段中点；三点均为插值点，拟合 y=a*x*x+b*x+c。
  * @return 拟合并通过白区/边界/容量检查时写 mid_points 并返回 true；否则返回 false，
  *         由调用方沿用原有半宽补偿。B 允许落在图像边框上，不向内缩。
  */
-static bool search_near_three_point(const bool *valid_l, const bool *valid_r, int row_num)
+static bool search_near_three_point(const bool *valid_l, const bool *valid_r, int row_num,
+                                    const float *half_width, bool &straight_clip)
 {
+    straight_clip = false;
     if(row_num < 8 || MAX_MID_POINT_NUM < 8)
     {
         return false;
@@ -853,6 +1170,15 @@ static bool search_near_three_point(const bool *valid_l, const bool *valid_r, in
             return false;
         }
         bx = found;
+    }
+
+    // 底部单边裁切：若 B 只是边框跳变、可见边沿/半宽仍支持直线延伸，则不用
+    // 三点曲线把中线拉向边框；由调用方沿用半宽补偿或原行中点。
+    if(search_near_straight_clip(valid_l, valid_r, row_num, best_s, best_e,
+                                 bx, best_side, half_width))
+    {
+        straight_clip = true;
+        return false;
     }
 
     // A：第0行已选白段中点，不使用直道半宽外推。
@@ -1007,6 +1333,9 @@ static bool search_near_mid(void)
         return false; // 双边完整时，原中线保持不变。
     }
 
+    // 记录进入近弯补偿前的原中线点数；门控回退时直接由左右边沿重建
+    // 原行中点，避免为临时副本再占一份静态数组。
+    int original_num = MIN(mid_point_num, MAX_MID_POINT_NUM);
     mid_point_num = 0;
     static int modes[MAX_MID_POINT_NUM];
     static bool valid_l[IMG_H], valid_r[IMG_H];
@@ -1027,7 +1356,8 @@ static bool search_near_mid(void)
     }
     // 用户确认的三点二次拟合：A=第0行白段中点，B=丢边侧边框白竖段中点，
     // C=中间高度白段中点。成功时直接输出，失败则沿用原有半宽补偿。
-    if(search_near_three_point(valid_l, valid_r, row_num))
+    bool straight_clip = false;
+    if(search_near_three_point(valid_l, valid_r, row_num, half_width, straight_clip))
     {
         return true;
     }
@@ -1045,7 +1375,17 @@ static bool search_near_mid(void)
         {
             if(line < 0 || line >= 97 || half_width[line] < 0)
             {
-                if(mid_point_num > 0) { break; }
+                if(mid_point_num > 0)
+                {
+                    // 底部裁切门控生效时，底部无参考宽度的几行不应截断后续
+                    // 半宽补偿；丢弃底部过渡点后继续。
+                    if(straight_clip && i <= MAX(6, IMG_H / 16))
+                    {
+                        mid_point_num = 0;
+                        continue;
+                    }
+                    break;
+                }
                 continue; // 底部无参考值时，从第一条可标定行开始。
             }
             // 当前行所在缺边段至少连续三行；前后均检查，避免在段尾提前停止。
@@ -1064,6 +1404,13 @@ static bool search_near_mid(void)
             }
             if(cover_num < 3)
             {
+                // 底部裁切门控生效时，丢边段起点附近可能只有一两行过渡；
+                // 丢弃尚未稳定的底部点，从连续缺边段开始半宽补偿。
+                if(straight_clip && i <= MAX(6, IMG_H / 16))
+                {
+                    mid_point_num = 0;
+                    continue;
+                }
                 break;
             }
             float estimate = left_valid ? edge_l[i].y + half_width[line] : edge_r[i].y - half_width[line];
@@ -1098,6 +1445,60 @@ static bool search_near_mid(void)
         mid_points[mid_point_num].y = mid;
         modes[mid_point_num] = mode;
         mid_point_num++;
+    }
+    // 底部裁切已拒绝侧边三点拟合，但半宽表在底部无效（或引导点过少）时，
+    // 保留 Search() 原有的逐行中点，避免整段中线丢失；该回退只用于本门控。
+    if(straight_clip && mid_point_num < MAX(6, row_num / 8))
+    {
+        // 原行中点在远端可能因白块选择跳变；只恢复连续、位于白区的前缀，
+        // 避免把边框采样噪声重新带进中线。原中点等价于左右边沿均值。
+        int restore_num = original_num;
+        for(int i = 0; i < restore_num; i++)
+        {
+            mid_points[i].x = edge_l[i].x;
+            mid_points[i].y = (edge_l[i].y + edge_r[i].y) / 2;
+        }
+        for(int i = 1; i < restore_num; i++)
+        {
+            int previous = mid_points[i - 1].y;
+            int current = mid_points[i].y;
+            if(!IS_WHITE(mid_points[i].x, current) ||
+               abs(current - previous) > MAX(3, IMG_W / 64))
+            {
+                restore_num = i;
+                break;
+            }
+        }
+        // 原行中点也可能落在靶环/斑马线掩码内；近弯输出仍按原始灰度判白。
+        for(int i = 0; i < restore_num; i++)
+        {
+            int row = mid_points[i].x, col = mid_points[i].y;
+            if(!search_near_selected_white(row, col))
+            {
+                restore_num = i;
+                break;
+            }
+            if(i == 0) continue;
+            int previous_row = mid_points[i - 1].x;
+            int previous_col = mid_points[i - 1].y;
+            int steps = MAX(2, 3 * MAX(abs(row - previous_row), abs(col - previous_col)));
+            bool blocked = false;
+            for(int j = 1; j <= steps; j++)
+            {
+                float t = (float)j / steps;
+                int x = (int)floorf(previous_row + t * (row - previous_row) + 0.5f);
+                int y = (int)floorf(previous_col + t * (col - previous_col) + 0.5f);
+                if(!search_near_selected_white(x, y))
+                {
+                    restore_num = i;
+                    blocked = true;
+                    break;
+                }
+            }
+            if(blocked) break;
+        }
+        mid_point_num = restore_num;
+        return true;
     }
     // 平滑像素噪声后，在两侧衔接各模式切换点；限制 Hermite 端点斜率可避免单边衰减造成的反向弯钩。
     static float smooth[MAX_MID_POINT_NUM];
@@ -1163,6 +1564,78 @@ static bool search_near_mid(void)
     }
     if(smooth_valid)
         for(int i = 0; i < mid_point_num; i++) mid_points[i].y = candidate[i];
+    // 底部裁切门控下，半宽补偿在远端可能因边界跳到画面边缘而回摆；
+    // 先用原始灰度复核点与连线，再截掉方向反转超过 2 像素的尾部，
+    // 避免把边框/掩码噪声当成回弯。
+    if(straight_clip && mid_point_num > 0)
+    {
+        int keep = mid_point_num;
+        bool stop = false;
+        for(int i = 0; i < mid_point_num && !stop; i++)
+        {
+            int row = mid_points[i].x, col = mid_points[i].y;
+            if(!search_near_selected_white(row, col))
+            {
+                keep = i;
+                break;
+            }
+            if(i == 0) continue;
+            int previous_row = mid_points[i - 1].x;
+            int previous_col = mid_points[i - 1].y;
+            int steps = MAX(2, 3 * MAX(abs(row - previous_row), abs(col - previous_col)));
+            for(int j = 1; j <= steps; j++)
+            {
+                float t = (float)j / steps;
+                int x = (int)floorf(previous_row + t * (row - previous_row) + 0.5f);
+                int y = (int)floorf(previous_col + t * (col - previous_col) + 0.5f);
+                if(!search_near_selected_white(x, y))
+                {
+                    keep = i;
+                    stop = true;
+                    break;
+                }
+            }
+        }
+        mid_point_num = keep;
+        int first = MIN(7, mid_point_num - 1);
+        if(mid_point_num >= 8)
+        {
+            int forward = mid_points[first].y - mid_points[0].y;
+            if(abs(forward) >= 2)
+            {
+                int sign = forward > 0 ? 1 : -1;
+                int extreme = mid_points[0].y;
+                int reversal_start = -1;
+                for(int i = 1; i < mid_point_num; i++)
+                {
+                    int delta = mid_points[i].y - mid_points[i - 1].y;
+                    // 单行横向变化超过 3 像素视为边沿跳变，保留其前连续段。
+                    if(abs(delta) > MAX(3, IMG_W / 64))
+                    {
+                        mid_point_num = i;
+                        break;
+                    }
+                    if(delta * sign < 0)
+                    {
+                        if(reversal_start < 0) reversal_start = i - 1;
+                    }
+                    else if(delta * sign > 0)
+                    {
+                        reversal_start = -1;
+                    }
+                    if((mid_points[i].y - extreme) * sign > 0)
+                    {
+                        extreme = mid_points[i].y;
+                    }
+                    else if(reversal_start >= 0 && (mid_points[i].y - extreme) * sign < -2)
+                    {
+                        mid_point_num = reversal_start + 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     return true; // 已检查缺边，结果可以为空；不能再退回边框平均值。
 }
 
@@ -1766,7 +2239,7 @@ static void search_curve_mid(void)
 
 /**
  * @brief 根据 Search() 求出的 mid_points 计算转向控制中心
- * @note 使用加权平均法，以高度为权重，计算中线点横坐标的平均值
+ * @note 远端中线使用有限增益权重，兼顾直线预瞄和远端噪声抑制
  */
 void calcTurningCenter(void)
 {
@@ -1785,15 +2258,58 @@ void calcTurningCenter(void)
         {
             break;
         }
-        // 以高度为权重，加一是为了在只有一个点时仍能求出有效转向中心
-        int weight = mid_points[i].x + 1;
+        // 等权平均的预瞄距离偏短，长直道容易反复追线；直接使用 x+1 又会
+        // 过度放大远端噪声。这里将权重限制在 4~9，远端最多约为近端的
+        // 2 倍，在提高预瞄距离的同时避免单个远端点主导转向中心。
+        int weight = 4 + mid_points[i].x / 10;
         weight_sum += weight;
         weighted_sum += weight * mid_points[i].y;
     }
     // 防止除 0
     if(weight_sum > 0)
     {
-        turning_center = weighted_sum / weight_sum;
+        int raw_center = weighted_sum / weight_sum;
+
+        // 圆环掩膜会随距离和视角逐帧变化。若直接把每帧结果送给舵机，
+        // 中线的单帧反向跳动会被 D 项放大成明显抖动。圆环附近只限制
+        // “方向突然反转”的变化；连续同方向变化仍允许快速跟随，不拖慢转弯。
+        static int filtered_center = IMAGE_CENTER_X;
+        static int last_raw_center = IMAGE_CENTER_X;
+        static int last_raw_delta = 0;
+        static int target_filter_hold = 0;
+
+        if(target_mask_present || target_detected)
+        {
+            target_filter_hold = 4; // 掩膜偶尔漏一帧时仍保持滤波连续
+        }
+        else if(target_filter_hold > 0)
+        {
+            target_filter_hold--;
+        }
+
+        if(target_filter_hold > 0)
+        {
+            int raw_delta = raw_center - last_raw_center;
+            bool direction_reversed = raw_delta * last_raw_delta < 0;
+            int max_step = direction_reversed ? 3 : 10;
+            int delta = raw_center - filtered_center;
+
+            if(delta > max_step) delta = max_step;
+            if(delta < -max_step) delta = -max_step;
+            if(abs(delta) <= 1) delta = 0;
+
+            filtered_center += delta;
+            turning_center = filtered_center;
+            last_raw_delta = raw_delta;
+        }
+        else
+        {
+            // 普通直道和弯道不增加图像滤波延迟，保证最快响应。
+            filtered_center = raw_center;
+            turning_center = raw_center;
+            last_raw_delta = 0;
+        }
+        last_raw_center = raw_center;
     }
 }
 
@@ -1878,6 +2394,8 @@ const cv::Mat *Image_GetOverlayFrame(void)
  */
 int Image_Init(void)
 {
+    target_confirm_frames = 0;
+    target_detected = zebra_detected = false;
     if(Camera_Init() != 0)
     {
         return -1;
@@ -1896,6 +2414,8 @@ int Image_Update(void)
     // 采集图像
     if(Camera_ReadFrame(&g_raw_frame) != 0 || g_raw_frame.empty())
     {
+        target_confirm_frames = 0;
+        target_detected = zebra_detected = false;
         return -1;
     }
 
@@ -1943,6 +2463,24 @@ int Image_Update(void)
 int Image_GetTurningCenter(void)
 {
     return turning_center;
+}
+
+/**
+ * @brief 获取当前帧的圆环识别结果。
+ * @retval 非 0 表示连续三帧检出圆环；本帧丢失立即清零。
+ */
+int Image_IsTargetDetected(void)
+{
+    return target_detected ? 1 : 0;
+}
+
+/**
+ * @brief 获取当前帧的斑马线识别结果。
+ * @retval 非 0 表示当前帧识别到斑马线，0 表示未识别到。
+ */
+int Image_IsZebraDetected(void)
+{
+    return zebra_detected ? 1 : 0;
 }
 
 /**
