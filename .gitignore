@@ -1,0 +1,32 @@
+# 构建产物
+build/
+build-windows/
+build-opencv-check/
+*.exe
+*.pdb
+*.obj
+*.o
+*.a
+*.dll
+*.lib
+*.ilk
+*.exp
+
+# 本地工具链，不进仓库
+tools/.test_runtime/
+
+# 测试原图和各轮输出图留在磁盘，不进 Git
+input/
+output/
+
+# 历史实验目录只保留源码、补丁和文字结果
+outputs/**/*.exe
+outputs/**/*.pdb
+outputs/**/*.dll
+outputs/**/*.lib
+
+# IDE / 系统
+.vs/
+*.user
+.DS_Store
+Thumbs.db

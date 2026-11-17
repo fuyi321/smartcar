@@ -1,0 +1,34 @@
+PASS clean straight
+FAIL stripe n=3 row=0 width=2
+FAIL stripe n=3 row=0 width=5
+FAIL stripe n=3 row=25 width=2
+FAIL stripe n=3 row=25 width=5
+FAIL stripe n=3 row=60 width=2
+FAIL stripe n=3 row=60 width=5
+FAIL stripe n=4 row=0 width=2
+FAIL stripe n=4 row=0 width=5
+FAIL stripe n=4 row=25 width=2
+FAIL stripe n=4 row=25 width=5
+FAIL stripe n=4 row=60 width=2
+FAIL stripe n=4 row=60 width=5
+PASS stripe n=8 row=0 width=2
+PASS stripe n=8 row=0 width=5
+PASS stripe n=8 row=25 width=2
+PASS stripe n=8 row=25 width=5
+PASS stripe n=8 row=60 width=2
+PASS stripe n=8 row=60 width=5
+FAIL slanted stripes
+FAIL outside white island stays disconnected
+PASS input pixels unchanged
+PASS zebra mask resets next frame
+FAIL ring immediate geometry / delayed report
+FAIL ring immediate geometry / delayed report
+PASS ring immediate geometry / delayed report
+PASS ring report resets on loss
+PASS bottom clipped ring
+PASS boundary-connected block not erased
+PASS single row noise rejected
+PASS curved boundary not erased
+FAIL ring and zebra in same frame
+PASS empty frame clears confirmation
+16/33 passed
