@@ -21,6 +21,13 @@ typedef struct {
     int16_t y;   // 列号，0 为图像最左边
 } ImagePoint;
 
+typedef struct {
+    int center;
+    int heading;
+    int curvature;
+    int confidence;
+} ImagePathInfo;
+
 extern uint8_t g_VideoImageData[MAX_VIDEO_LINE][MAX_VIDEO_POINT];
 extern uint8_t binary_threshold;
 extern int edge_num_l;
@@ -36,6 +43,7 @@ void calcTurningCenter(void);
 int Image_Init(void);
 int Image_Update(void);
 int Image_GetTurningCenter(void);
+int Image_GetPathInfo(ImagePathInfo *info);
 const cv::Mat *Image_GetGrayFrame(void);
 const cv::Mat *Image_GetBinaryFrame(void);
 void Image_DrawOverlay(void);
