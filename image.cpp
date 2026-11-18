@@ -61,7 +61,39 @@ static int search_median(int a, int b, int c);
 static bool search_near_valid = false;
 static bool search_obstacle_mid(void);
 
-static uint8_t target_mask[IMG_H][IMG_W]; // 仅供搜线使用，不修改原始灰度图
+enum TargetMaskBits : uint8_t { TARGET_REPORT = 1, TARGET_REPAIR = 2 };
+static uint8_t target_mask[IMG_H][IMG_W]; // 识别和控制共用存储，各自使用独立位
+enum TargetGate {
+    TARGET_GATE_FAR = 1, TARGET_GATE_FAR_WHITE = 2, TARGET_GATE_NEAR_WHITE = 4,
+    TARGET_GATE_OVERLAP = 8, TARGET_GATE_NO_BREAK = 16, TARGET_GATE_NO_GAIN = 32
+};
+#ifdef IMAGE_RING_DIAGNOSTICS
+static unsigned target_gate_rejections;
+static bool target_report_candidate;
+static bool target_report_seen;
+static int raw_edge_count;
+static ImagePoint raw_edge_l[IMG_H], raw_edge_r[IMG_H];
+static const char *path_fit_source;
+static int outer_edge_repairs;
+static int ring_obstacle_rejections;
+static int obstacle_candidate_side;
+static int obstacle_candidate_lower, obstacle_candidate_upper;
+static int obstacle_sweep_first, obstacle_sweep_last;
+static int turning_center_unfiltered, turning_center_filter_input;
+static int far_branch_cutoff;
+static int prefit_edge_count;
+static ImagePoint prefit_edge_l[IMG_H], prefit_edge_r[IMG_H];
+#endif
+
+static bool reject_target_repair(TargetGate reason)
+{
+#ifdef IMAGE_RING_DIAGNOSTICS
+    target_gate_rejections |= reason;
+#else
+    (void)reason;
+#endif
+    return false;
+}
 static bool target_detected = false;
 static bool target_repair_applied = false;
 static bool target_near_candidate = false;
@@ -100,7 +132,7 @@ static void prepare_element_binary(void)
 
 // 靶环的黑色部分在赛道几何计算中视作白色，避免后续弯道补线再次截断。
 #undef IS_WHITE
-#define IS_WHITE(x, y) (IMG[(x)][(y)] > binary_threshold || target_mask[(x)][(y)] || zebra_mask[(x)][(y)])
+#define IS_WHITE(x, y) (IMG[(x)][(y)] > binary_threshold || (target_mask[(x)][(y)] & TARGET_REPAIR) || zebra_mask[(x)][(y)])
 
 static int target_flood(int row, int col, bool white, uint8_t seen[IMG_H][IMG_W],
                         int *queue, bool &touches_border, bool raw = false)
@@ -187,38 +219,31 @@ static bool target_ray_span(int row, int col, int dx, int dy, TargetRaySpan &spa
 static bool target_can_repair(int first, int last, int left, int right)
 {
     int center = (left + right) / 2;
-    for(int row = first; row <= last && row < edge_num_l; row++)
-    {
-        if(center >= edge_l[row].y && center <= edge_r[row].y)
-        {
-            target_detected = true;
-            break;
-        }
-    }
-    if(first >= TURN_HEIGHT || last + 1 >= IMG_H) return false;
+    if(first >= TURN_HEIGHT || last + 1 >= IMG_H)
+        return reject_target_repair(TARGET_GATE_FAR);
 
     int far = last + 1;
     while(far < IMG_H && far <= last + 3 && IMG[far][center] <= binary_threshold) far++;
-    if(far >= IMG_H || far > last + 3) return false;
+    if(far >= IMG_H || far > last + 3) return reject_target_repair(TARGET_GATE_FAR_WHITE);
 
     int far_left = center;
     int far_right = center;
     while(far_left > 0 && IMG[far][far_left - 1] > binary_threshold) far_left--;
     while(far_right + 1 < IMG_W && IMG[far][far_right + 1] > binary_threshold) far_right++;
-    if(far_left >= left || far_right <= right) return false;
+    if(far_left >= left || far_right <= right) return reject_target_repair(TARGET_GATE_FAR_WHITE);
 
     // 贴底时没有下方完整白带，要求底行至少有一侧原始白带与上方通道重合。
     int near_row = first > 0 ? MIN(first - 1, edge_num_l - 1) : 0;
-    if(near_row < 0 || (first > 0 && first - near_row > 3)) return false;
+    if(near_row < 0 || (first > 0 && first - near_row > 3)) return reject_target_repair(TARGET_GATE_NEAR_WHITE);
     if(first == 0)
     {
         bool left_flank = left - 1 >= far_left && IMG[0][left - 1] > binary_threshold;
         bool right_flank = right + 1 <= far_right && IMG[0][right + 1] > binary_threshold;
-        if(!left_flank && !right_flank) return false;
+        if(!left_flank && !right_flank) return reject_target_repair(TARGET_GATE_NEAR_WHITE);
     }
     else if(left <= edge_l[near_row].y || right >= edge_r[near_row].y)
     {
-        return false;
+        return reject_target_repair(TARGET_GATE_NEAR_WHITE);
     }
 
     // 只填影响白带连续性或宽度的候选。
@@ -227,28 +252,28 @@ static bool target_can_repair(int first, int last, int left, int right)
     {
         int overlap = MIN(far_right, edge_r[near_row].y) - MAX(far_left, edge_l[near_row].y) + 1;
         int near_width = edge_r[near_row].y - edge_l[near_row].y + 1;
-        if(overlap < MAX(3, near_width / 2)) return false;
+        if(overlap < MAX(3, near_width / 2)) return reject_target_repair(TARGET_GATE_OVERLAP);
     }
     for(int row = first; row <= last; row++)
     {
         if(row < edge_num_l && edge_l[row].y < left && edge_r[row].y > right) continue;
-        target_detected = true;
         target_near_candidate = true;
         return true;
     }
-    return false;
+    return reject_target_repair(TARGET_GATE_NO_BREAK);
 }
 
 /**
  * @brief 圆环备用补线：允许环形黑线存在小断口，但四个方向都必须满足白黑白结构。
  * @note 只把椭圆外框内的非白像素加入掩膜，避免把圆环旁边的赛道外黑区填白。
  */
-static void search_target_ray_fallback(void)
+static bool search_target_ray_fallback(TargetMaskBits use)
 {
     // 每隔两个像素检查一个可能的圆心，不再依赖“内部白块必须完全封闭”。
     // 圆环有反光缺口、内部白区与赛道连通时，原来的白块中心会偏离圆心；
     // 稀疏扫描仍能在圆环内部找到同时满足四方向白黑白结构的点。
-    for(int row = 2; row < IMG_H - 2; row += 2)
+    int limit = use == TARGET_REPORT ? IMG_H - 2 : MIN(IMG_H - 2, TURN_HEIGHT + IMG_H * 2 / 5);
+    for(int row = 2; row < limit; row += 2)
         for(int center_col = 2; center_col < IMG_W - 2; center_col += 2)
         {
             if(!element_white[row][center_col])
@@ -276,7 +301,7 @@ static void search_target_ray_fallback(void)
 
             bool clipped_bottom = !target_ray_span(row, center_col, -1, 0, ray_near);
             if(clipped_bottom &&
-               (row >= TURN_HEIGHT / 2 || ray_near.black_length == 0))
+               (use == TARGET_REPORT || row >= TURN_HEIGHT / 2 || ray_near.black_length == 0))
                 continue;
 
             int inner_left = center_col - ray_l.black_col;
@@ -311,7 +336,7 @@ static void search_target_ray_fallback(void)
             }
 
             int first = clipped_bottom ? 0 : near_row + 1;
-            if(!target_can_repair(first, far_row - 1, left + 1, right - 1)) continue;
+            if(use == TARGET_REPAIR && !target_can_repair(first, far_row - 1, left + 1, right - 1)) continue;
             int center_x2 = near_row + far_row;
             int center_y2 = left + right;
             long long width2 = (long long)width * width;
@@ -323,19 +348,16 @@ static void search_target_ray_fallback(void)
                     long long nx = 2LL * c - center_y2;
                     long long ny = 2LL * r - center_x2;
                     if(nx * nx * height2 + ny * ny * width2 <= width2 * height2 &&
-                       IMG[r][c] <= binary_threshold)
+                       (use == TARGET_REPORT ? !element_white[r][c] : IMG[r][c] <= binary_threshold))
                     {
-                        target_mask[r][c] = 1;
+                        target_mask[r][c] |= use;
                         masked++;
                     }
                 }
 
-            if(masked > 0)
-            {
-                target_repair_applied = true;
-                return;
-            }
+            if(masked >= (use == TARGET_REPORT ? 8 : 1)) return true;
         }
+    return false;
 }
 
 /**
@@ -344,10 +366,11 @@ static void search_target_ray_fallback(void)
  *       通过左右、上下四个方向的"白—黑—白"射线验证环结构，
  *       下侧环带缺失时允许贴底，但不触碰上、左、右边界以免误判。
  */
-static void search_target_mask(void)
+static bool search_target_mask(void)
 {
     static uint8_t black_seen[IMG_H][IMG_W];
     static int queue[IMG_H * IMG_W];
+    bool report_mask_present = false;
     for(int row = 0; row < IMG_H; row++)
         for(int col = 1; col < IMG_W - 1; col++)
         {
@@ -408,17 +431,21 @@ static void search_target_mask(void)
                     continue;
             }
 
-            if(!target_can_repair(min_r, max_r, min_c, max_c)) continue;
+            uint8_t use = TARGET_REPORT;
+            report_mask_present = true;
+            if(target_can_repair(min_r, max_r, min_c, max_c))
+            {
+                use |= TARGET_REPAIR;
+                target_repair_applied = true;
+            }
             for(int i = 0; i < count; i++)
-                target_mask[queue[i] / IMG_W][queue[i] % IMG_W] = 1;
-            target_repair_applied = true;
+                target_mask[queue[i] / IMG_W][queue[i] % IMG_W] |= use;
         }
 
-    // 已找到候选但未确认补线时，备用扫描仍可寻找更靠近的靶环。
-    if(!target_repair_applied && edge_num_l <= TURN_HEIGHT)
-    {
-        search_target_ray_fallback();
-    }
+    if(!report_mask_present) report_mask_present = search_target_ray_fallback(TARGET_REPORT);
+    // 白块误接到横臂时点数也可能很多，备用补线按候选几何逐个检查。
+    if(!target_repair_applied) target_repair_applied = search_target_ray_fallback(TARGET_REPAIR);
+    return report_mask_present;
 }
 
 // Repeated black stripes must be bounded by substantial white runs.
@@ -518,7 +545,7 @@ static void search_zebra_mask(void)
 }
 
 // 从底部追踪连续白块。靶环补线通过门槛后才进行第二次搜索。
-static void search_lane_edges(void)
+static void search_lane_edges(uint8_t target_bits)
 {
     edge_num_l = edge_num_r = 0;
     int line = 0;
@@ -536,7 +563,8 @@ static void search_lane_edges(void)
         for(int i = 0; i < IMG_W && white_block_num < MAX_WB_NUM; )
         {
             // 如果是白色，说明找到起点
-            if(IS_WHITE(line, i))
+            if(IMG[line][i] > binary_threshold || zebra_mask[line][i] ||
+               (target_mask[line][i] & target_bits))
             {
                 wb_start[white_block_num] = i;
 
@@ -545,7 +573,9 @@ static void search_lane_edges(void)
                 {
                     i++;
                 }
-                while(i < IMG_W && IS_WHITE(line, i));
+                while(i < IMG_W &&
+                      (IMG[line][i] > binary_threshold || zebra_mask[line][i] ||
+                       (target_mask[line][i] & target_bits)));
                 
                 // 跳出内层循环时，i 已经指向黑色像素或右边界外，它的左侧才是白块终点
                 wb_end[white_block_num] = i - 1;
@@ -656,6 +686,142 @@ static void search_lane_edges(void)
     
 }
 
+// 单侧横向外扩需要持续两行。只约束远端，放过贴环后恢复外沿的近场跳变。
+static int search_far_branch_start(void)
+{
+    for(int row = TURN_HEIGHT + 1; row + 1 < edge_num_l; row++)
+    {
+        int anchor = row - 4;
+        int width = edge_r[anchor].y - edge_l[anchor].y;
+        if(width < 12) continue;
+
+        int left = edge_l[anchor].y - edge_l[row].y;
+        int right = edge_r[row].y - edge_r[anchor].y;
+        int wide = MAX(18, width * 2 / 3);
+        int drift = MAX(10, width / 2);
+        if((left >= wide && abs(right) <= drift &&
+            edge_l[anchor].y - edge_l[row + 1].y >= wide) ||
+           (right >= wide && abs(left) <= drift &&
+            edge_r[row + 1].y - edge_r[anchor].y >= wide))
+            return row - 1;
+    }
+    return IMG_H;
+}
+
+// 整段使用同一个双边参考，把正常道宽投影到贴环段的可信对侧边界。
+static int search_target_outer_edges(void)
+{
+    const int reference_span = 4;
+    const int max_extension = TURN_HEIGHT / 2;
+    const int near_count = MIN(edge_num_l, TURN_HEIGHT + 1);
+    int first_ring = near_count;
+    int last_ring = -1;
+    for(int row = 0; row < near_count; row++)
+    {
+        int left = MAX(0, edge_l[row].y - IMG_W / 3);
+        int right = MIN(IMG_W - 1, edge_r[row].y + IMG_W / 3);
+        for(int col = left; col <= right; col++)
+            if(target_mask[row][col] & TARGET_REPORT)
+            {
+                first_ring = MIN(first_ring, row);
+                last_ring = row;
+                break;
+            }
+    }
+    if(last_ring < 0) return 0;
+
+    for(int ref = last_ring + 1; ref + reference_span < near_count &&
+        ref <= last_ring + 5; ref++)
+    {
+        int end = ref + reference_span;
+        int width = edge_r[ref].y - edge_l[ref].y;
+        int end_width = edge_r[end].y - edge_l[end].y;
+        int taper = end_width - width;
+        if(width < IMG_W / 4 || taper < -2 * reference_span || taper > 0) continue;
+
+        bool stable = true;
+        for(int row = ref; row <= end; row++)
+        {
+            int dl = (edge_l[end].y - edge_l[ref].y) * (row - ref) / reference_span;
+            int dr = (edge_r[end].y - edge_r[ref].y) * (row - ref) / reference_span;
+            if(abs(edge_l[row].y - edge_l[ref].y - dl) > 3 ||
+               abs(edge_r[row].y - edge_r[ref].y - dr) > 3)
+                stable = false;
+        }
+        if(!stable || ref - MAX(0, first_ring - 2) > max_extension) continue;
+
+        for(int side = 0; side < 2; side++)
+        {
+            ImagePoint *edge = side == 0 ? edge_l : edge_r;
+            const ImagePoint *other = side == 0 ? edge_r : edge_l;
+            int direction = side == 0 ? -1 : 1;
+            int repaired[TURN_HEIGHT + 1];
+            int begin = ref;
+            int supported = 0;
+            int changed = 0;
+            for(int row = ref - 1; row >= MAX(0, ref - max_extension); row--)
+            {
+                int projected_other = other[ref].y +
+                    (other[end].y - other[ref].y) * (row - ref) / reference_span;
+                if(abs(other[row].y - projected_other) > 6) break;
+
+                int projected_width = width + taper * (row - ref) / reference_span;
+                int expected = other[row].y + direction * projected_width;
+                int missing = direction * (expected - edge[row].y);
+                if(missing < -8 || expected < 2 || expected >= IMG_W - 2) break;
+
+                int outer = edge[row].y;
+                bool observed_outer = false;
+                if(missing >= 8)
+                {
+                    outer = expected;
+                    for(int offset = 0; offset <= 6; offset++)
+                    {
+                        int low = expected - offset, high = expected + offset;
+                        if(low > 0 && low < IMG_W - 1 &&
+                           IMG[row][low] > binary_threshold &&
+                           IMG[row][low + direction] <= binary_threshold)
+                        {
+                            outer = low;
+                            observed_outer = true;
+                            break;
+                        }
+                        if(high > 0 && high < IMG_W - 1 &&
+                           IMG[row][high] > binary_threshold &&
+                           IMG[row][high + direction] <= binary_threshold)
+                        {
+                            outer = high;
+                            observed_outer = true;
+                            break;
+                        }
+                    }
+                }
+                int next = row + 1 == ref ? edge[ref].y : repaired[row + 1];
+                if(abs(outer - next) > 8) break;
+                repaired[row] = outer;
+                if(outer != edge[row].y) changed++;
+                if(observed_outer) supported++;
+                begin = row;
+            }
+
+            // 仅提交整段连续结果，防止几行局部补丁产生新的宽度台阶。
+            if(begin > first_ring || ref - begin < 3 || changed < 3 ||
+               supported * 2 < changed)
+                continue;
+
+            int applied = 0;
+            for(int row = begin; row < ref; row++)
+            {
+                if(edge[row].y == repaired[row]) continue;
+                edge[row].y = repaired[row];
+                applied++;
+            }
+            return applied;
+        }
+    }
+    return 0;
+}
+
 static bool search_branch_mid(void)
 {
     const int span = 3;
@@ -741,30 +907,60 @@ void Search()
     memset(target_mask, 0, sizeof(target_mask));
     prepare_element_binary();
     search_zebra_mask();
-    search_lane_edges();
-    search_target_mask();
+    search_lane_edges(0);
+    int far_cutoff = search_far_branch_start();
+#ifdef IMAGE_RING_DIAGNOSTICS
+    target_gate_rejections = 0;
+    raw_edge_count = edge_num_l;
+    memcpy(raw_edge_l, edge_l, raw_edge_count * sizeof(ImagePoint));
+    memcpy(raw_edge_r, edge_r, raw_edge_count * sizeof(ImagePoint));
+#endif
+    bool report_mask_present = search_target_mask();
+    int raw_count = MIN(edge_num_l, TURN_HEIGHT + 1);
+    int raw_width[TURN_HEIGHT + 1];
     if(target_repair_applied)
-    {
-        int raw_count = MIN(edge_num_l, TURN_HEIGHT + 1);
-        int raw_width[TURN_HEIGHT + 1];
         for(int row = 0; row < raw_count; row++)
             raw_width[row] = edge_r[row].y - edge_l[row].y;
 
-        search_lane_edges();
+    if(report_mask_present)
+    {
+        // 用基线白块规则确认标志，之后重搜控制用边线。
+        search_lane_edges(TARGET_REPORT);
+        for(int row = 0; row < edge_num_l && !target_detected; row++)
+            for(int col = edge_l[row].y; col <= edge_r[row].y; col++)
+                if(target_mask[row][col] & TARGET_REPORT)
+                {
+                    target_detected = true;
+                    break;
+                }
+        search_lane_edges(target_repair_applied ? TARGET_REPAIR : 0);
+    }
+    else if(target_repair_applied)
+    {
+        search_lane_edges(TARGET_REPAIR);
+    }
+#ifdef IMAGE_RING_DIAGNOSTICS
+    target_report_candidate = report_mask_present;
+    target_report_seen = target_detected;
+#endif
+    if(target_repair_applied)
+    {
         int count = MIN(edge_num_l, TURN_HEIGHT + 1);
         bool improved = false;
         for(int row = 0; row < count; row++)
         {
             if(row < raw_count && edge_r[row].y - edge_l[row].y <= raw_width[row]) continue;
             for(int col = edge_l[row].y; col <= edge_r[row].y; col++)
-                if(target_mask[row][col]) improved = true;
+                if(target_mask[row][col] & TARGET_REPAIR) improved = true;
             if(improved) break;
         }
         if(count < raw_count || !improved)
         {
-            target_repair_applied = false;
-            memset(target_mask, 0, sizeof(target_mask));
-            search_lane_edges();
+            target_repair_applied = reject_target_repair(TARGET_GATE_NO_GAIN);
+            for(int row = 0; row < IMG_H; row++)
+                for(int col = 0; col < IMG_W; col++)
+                    target_mask[row][col] &= ~TARGET_REPAIR;
+            search_lane_edges(0);
         }
     }
 
@@ -778,6 +974,20 @@ void Search()
         target_confirm_frames = 0;
     target_detected = target_confirm_frames >= TARGET_CONFIRM_FRAMES;
 
+    int outer_repairs = target_detected ? search_target_outer_edges() : 0;
+    if(outer_repairs > 0) target_repair_applied = true;
+    far_cutoff = MIN(far_cutoff, search_far_branch_start());
+#ifdef IMAGE_RING_DIAGNOSTICS
+    outer_edge_repairs = outer_repairs;
+    ring_obstacle_rejections = 0;
+    obstacle_candidate_side = obstacle_candidate_lower = obstacle_candidate_upper = -1;
+    obstacle_sweep_first = obstacle_sweep_last = -1;
+    far_branch_cutoff = far_cutoff == IMG_H ? -1 : far_cutoff;
+    prefit_edge_count = edge_num_l;
+    memcpy(prefit_edge_l, edge_l, prefit_edge_count * sizeof(ImagePoint));
+    memcpy(prefit_edge_r, edge_r, prefit_edge_count * sizeof(ImagePoint));
+#endif
+
     // 赛道中线计算
     // 先按原方法计算中线；没有确认弯道时，保留该结果。
 
@@ -787,14 +997,43 @@ void Search()
         mid_points[i].x = edge_l[i].x;
         mid_points[i].y = (edge_l[i].y + edge_r[i].y) / 2;
     }
-    bool special_path = search_obstacle_mid() || search_crossroad_mid();
-    branch_path_rebuilt = !special_path && search_branch_mid();
+    bool obstacle_path = search_obstacle_mid();
+    bool crossroad_path = !obstacle_path && search_crossroad_mid();
+    bool special_path = obstacle_path || crossroad_path;
+    if(!special_path && far_cutoff < mid_point_num) mid_point_num = far_cutoff;
+    // 已确认靶环时，近端的宽度恢复交给环区修复；远场仍使用独立截断。
+    branch_path_rebuilt = !special_path && !target_detected && search_branch_mid();
+#ifdef IMAGE_RING_DIAGNOSTICS
+    path_fit_source = obstacle_path ? "obstacle" : crossroad_path ? "crossroad" :
+                      branch_path_rebuilt ? "branch" : "row_mid";
+#endif
     if(!special_path && !branch_path_rebuilt)
     {
-        search_near_valid = search_near_mid();
-        search_curve_mid();
+        // 整段修复已经建立连续的双边通道，直接使用其逐行中点。
+        if(outer_repairs == 0) search_near_valid = search_near_mid();
+#ifdef IMAGE_RING_DIAGNOSTICS
+        if(search_near_valid) path_fit_source = "near";
+#endif
+        if(far_cutoff == IMG_H && outer_repairs == 0)
+        {
+            search_curve_mid();
+        }
+        else
+        {
+            // 按列延伸会重新进入已被排除的横向白区。
+            int count = 0;
+            while(count < mid_point_num && mid_points[count].x < far_cutoff) count++;
+            mid_point_num = count;
+#ifdef IMAGE_RING_DIAGNOSTICS
+            path_fit_source = outer_repairs > 0 ? "ring_outer_span" :
+                              search_near_valid ? "near_far_cutoff" : "row_far_cutoff";
+#endif
+        }
     }
-    finish_target_near_path(!special_path && !zebra_detected);
+    finish_target_near_path(!special_path && !zebra_detected && !branch_path_rebuilt && far_cutoff == IMG_H);
+#ifdef IMAGE_RING_DIAGNOSTICS
+    if(target_path_reused) path_fit_source = "history";
+#endif
 }
 
 /**
@@ -908,6 +1147,41 @@ static bool search_obstacle_mid(void)
                 size++;
             }
             if(size <= upper) continue;
+
+            // 核对实际将被切掉的白带，包含内凹区前后的混合段。
+            bool ring_wall = false;
+#ifdef IMAGE_RING_DIAGNOSTICS
+            obstacle_candidate_side = side;
+            obstacle_candidate_lower = lower;
+            obstacle_candidate_upper = upper;
+            obstacle_sweep_first = obstacle_sweep_last = -1;
+#endif
+            for(int row = 0; row < size; row++)
+            {
+                int fitted = side == 0 ? left[row].y : right[row].y;
+                if(fitted == edge[row].y) continue;
+#ifdef IMAGE_RING_DIAGNOSTICS
+                if(obstacle_sweep_first < 0) obstacle_sweep_first = row;
+                obstacle_sweep_last = row;
+#endif
+                if(!target_detected || ring_wall) continue;
+                int first = MAX(0, MIN(edge[row].y, fitted) - 2);
+                int last = MIN(IMG_W - 1, MAX(edge[row].y, fitted) + 2);
+                for(int col = first; col <= last; col++)
+                    if(target_mask[row][col] & (TARGET_REPORT | TARGET_REPAIR))
+                    {
+                        ring_wall = true;
+                        break;
+                    }
+            }
+            if(ring_wall)
+            {
+#ifdef IMAGE_RING_DIAGNOSTICS
+                ring_obstacle_rejections++;
+#endif
+                continue;
+            }
+
             for(int j = 0; j < size; j++)
             {
                 edge_l[j] = left[j]; edge_r[j] = right[j]; mid_points[j] = middle[j];
@@ -2393,6 +2667,9 @@ static void search_curve_mid(void)
     {
         return; // 远弯证据不足时，保留单边补偿结果和原始边界。
     }
+#ifdef IMAGE_RING_DIAGNOSTICS
+    path_fit_source = curve_valid ? "curve" : "curve_near_only";
+#endif
     search_save_mid(points, point_num);
 
     // 中线已经保存，复用暂存数组输出真实边界；按容量抽取后仍保留远端。
@@ -2435,6 +2712,9 @@ static void search_curve_mid(void)
  */
 void calcTurningCenter(void)
 {
+#ifdef IMAGE_RING_DIAGNOSTICS
+    turning_center_unfiltered = turning_center_filter_input = -1;
+#endif
     if(mid_point_num == 0)
     {
         image_path_heading = 0;
@@ -2603,6 +2883,9 @@ void calcTurningCenter(void)
                                         abs(image_path_heading) <= 4 &&
                                         image_path_curvature <= 3;
         int raw_center_before_straight_filter = raw_center;
+#ifdef IMAGE_RING_DIAGNOSTICS
+        turning_center_unfiltered = raw_center;
+#endif
         if(stable_straight_geometry &&
            !target_repair_applied && !target_path_reused && !zebra_detected)
         {
@@ -2633,6 +2916,10 @@ void calcTurningCenter(void)
         static int last_raw_delta = 0;
         static int jump_candidate_direction = 0;
         static int jump_candidate_frames = 0;
+
+#ifdef IMAGE_RING_DIAGNOSTICS
+        turning_center_filter_input = raw_center;
+#endif
 
         if(target_repair_applied || target_path_reused)
         {
