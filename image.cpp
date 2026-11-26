@@ -1,4 +1,4 @@
-#include "image.h"
+﻿#include "image.h"
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
@@ -21,7 +21,26 @@ int turning_center = IMAGE_CENTER_X; // 转向中心，默认在图像正中间
 static int image_path_heading = 0;
 static int image_path_curvature = 0;
 static int image_path_confidence = 0;
+static float image_straight_center = -1.0f;
+static float image_straight_slope = 0.0f;
+static int image_small_curve = 0;
+static bool image_use_lane_geometry = false;
+static bool image_special_path = false;
+static bool image_obstacle_path = false;
+static bool image_obstacle_ahead = false;
+static int image_obstacle_near_side = 0;
+static int image_near_left_edge = -1;
+static int image_near_right_edge = -1;
+struct ObstacleCorridor {
+    int avoid_side = 0;
+    int entry_row = -1;
+    int center = -1;
+    int face_room_pct = -1;
+};
+static ObstacleCorridor image_obstacle_corridor;
 static int image_near_lost_frames = 0;
+static int image_reacquire_frames = -1;
+static int image_reacquire_center = IMAGE_CENTER_X;
 
 static cv::Mat g_raw_frame; // 摄像头原始 BGR 图像
 static cv::Mat g_gray_frame; // 灰度图
@@ -60,8 +79,12 @@ static bool search_crossroad_mid(void); // 十字路口补线模块
 static int search_median(int a, int b, int c);
 static bool search_near_valid = false;
 static bool search_obstacle_mid(void);
+static bool search_obstacle_approach(void);
+static int obstacle_free_edge_at_near_row(const ImagePoint *other, int count, int outward);
 
-enum TargetMaskBits : uint8_t { TARGET_REPORT = 1, TARGET_REPAIR = 2 };
+enum TargetMaskBits : uint8_t {
+    TARGET_REPORT = 1, TARGET_REPAIR = 2, TARGET_BRAKE = 4, TARGET_NO_BRAKE = 8
+};
 static uint8_t target_mask[IMG_H][IMG_W]; // 识别和控制共用存储，各自使用独立位
 enum TargetGate {
     TARGET_GATE_FAR = 1, TARGET_GATE_FAR_WHITE = 2, TARGET_GATE_NEAR_WHITE = 4,
@@ -95,6 +118,10 @@ static bool reject_target_repair(TargetGate reason)
     return false;
 }
 static bool target_detected = false;
+static int target_center_row = -1;
+static int target_approach_row = -1;
+static int target_preview_last_row = -1, target_preview_last_col = -1;
+static int target_preview_last_width = 0;
 static bool target_repair_applied = false;
 static bool target_near_candidate = false;
 static bool target_path_reused = false;
@@ -106,9 +133,12 @@ static unsigned target_reuse_frames = 0;
 static uint8_t element_white[IMG_H][IMG_W];
 static uint8_t zebra_mask[IMG_H][IMG_W];
 static bool zebra_detected = false;
+static int zebra_nearest_row = -1;
 // Only the reporting flag is debounced; geometry masks always use this frame.
 static unsigned target_confirm_frames = 0;
 static const unsigned TARGET_CONFIRM_FRAMES = 3;
+static unsigned target_brake_confirm_frames = 0;
+static const unsigned TARGET_BRAKE_CONFIRM_FRAMES = 2;
 
 // 全图 OTSU 保留赛道边界；局部均值阈值单独保留浅色靶环的纹理。
 static void prepare_element_binary(void)
@@ -215,6 +245,223 @@ static bool target_ray_span(int row, int col, int dx, int dy, TargetRaySpan &spa
     return span.black_length > 0;
 }
 
+// 制动候选至少有三个象限呈现离轴的白-黑-白弧带。矩形角、交叉线和
+// 条纹可以通过四条轴向射线，但通常不满足这个判据；允许圆环缺一段弧。
+static bool target_has_diagonal_arcs(int top, int bottom, int left, int right, bool local_threshold = false)
+{
+    const auto sample = [=](int row_sign, int col_sign, int fraction) {
+        const int row = (10 * (top + bottom) + row_sign * (bottom - top) * fraction + 10) / 20;
+        const int col = (10 * (left + right) + col_sign * (right - left) * fraction + 10) / 20;
+        return row * IMG_W + col;
+    };
+    int supported = 0;
+    for(int row_sign = -1; row_sign <= 1; row_sign += 2)
+        for(int col_sign = -1; col_sign <= 1; col_sign += 2)
+        {
+            const int inner = sample(row_sign, col_sign, 4);
+            const int outer = sample(row_sign, col_sign, 9);
+            if(!element_white[inner / IMG_W][inner % IMG_W] ||
+               !element_white[outer / IMG_W][outer % IMG_W]) continue;
+            for(int fraction = 6; fraction <= 8; fraction++)
+            {
+                const int pos = sample(row_sign, col_sign, fraction);
+                const int row = pos / IMG_W;
+                const int col = pos % IMG_W;
+                const bool dark = local_threshold ? !element_white[row][col] :
+                                                     IMG[row][col] <= binary_threshold;
+                if(dark && !zebra_mask[row][col])
+                {
+                    supported++;
+                    break;
+                }
+            }
+        }
+    return supported >= 3;
+}
+
+// 远处小环的斜向采样点可能取整到同一个像素。圆弧在角点留白，
+// 并沿相邻的水平或竖直侧延伸。按像素检查四个象限，至少三个有弧段。
+static bool target_has_small_preview_arcs(const TargetRaySpan &near_ray,
+                                         const TargetRaySpan &far_ray,
+                                         int outer_left, int outer_right,
+                                         int inner_left, int inner_right)
+{
+    const int center_row_twice = near_ray.black_row + far_ray.black_row;
+    const int center_col_twice = inner_left + inner_right;
+    int supported = 0;
+    for(int row_side = -1; row_side <= 1; row_side += 2)
+        for(int col_side = -1; col_side <= 1; col_side += 2)
+        {
+            const int row = row_side < 0 ? near_ray.outer_row + 1 : far_ray.outer_row - 1;
+            const int col = col_side < 0 ? outer_left + 1 : outer_right - 1;
+            if(!element_white[row][col]) continue;
+
+            bool has_arc = false;
+            for(int c = col - col_side; col_side * (2 * c - center_col_twice) > 0; c -= col_side)
+                has_arc |= !element_white[row][c] && !zebra_mask[row][c];
+            for(int r = row - row_side; row_side * (2 * r - center_row_twice) > 0; r -= row_side)
+                has_arc |= !element_white[r][col] && !zebra_mask[r][col];
+            if(has_arc) supported++;
+        }
+    return supported >= 3;
+}
+
+static void record_target_preview(int row, int col, int width)
+{
+    const int forward_rows = target_preview_last_row - row;
+    // 图传回放中远环一帧可前移 17 行。仅在向车头移动且环宽增加时放宽配对。
+    const bool approaching = target_preview_last_row >= 48 && forward_rows > 9 &&
+                             forward_rows <= 18 && width > target_preview_last_width;
+    if(row >= 0 && target_preview_last_row >= 0 && abs(col - target_preview_last_col) <= 10 &&
+       (abs(forward_rows) <= 9 || approaching)) target_approach_row = row;
+    target_preview_last_row = row;
+    target_preview_last_col = col;
+    target_preview_last_width = width;
+}
+
+// 远环预览只负责提前限速，停车仍由独立的制动候选确认。
+static void find_target_approach(void)
+{
+    const int last = MIN(76, MIN(edge_num_l, edge_num_r) - 7);
+    if(zebra_detected || zebra_nearest_row >= 0 || image_obstacle_path)
+    {
+        record_target_preview(-1, -1, 0);
+        return;
+    }
+    int small_row = -1, small_col = -1, small_candidate_width = 0;
+    for(int row = 24; row < last; row++)
+    {
+        const int near = row - 6, far = row + 6;
+        const int left = MAX(edge_l[near].y, edge_l[far].y) + 2;
+        const int right = MIN(edge_r[near].y, edge_r[far].y) - 2;
+        const int lane_width = edge_r[row].y - edge_l[row].y;
+        if(right - left < 10 || lane_width < 18 ||
+           abs(edge_l[near].y + edge_r[near].y - edge_l[far].y - edge_r[far].y) > 16)
+            continue;
+
+        // 同一连续白块里的像素共用左右黑带和外侧白点，每行只向右扫描一次。
+        const uint8_t *white = element_white[row];
+        int pos = left;
+        while(pos <= right && !white[pos]) pos++;
+        int previous_white_end = left - 1;
+        while(pos <= right)
+        {
+            const int inner_left = pos;
+            while(pos <= right && white[pos]) pos++;
+            const int inner_right = pos - 1;
+            while(pos <= right && !white[pos]) pos++;
+            const int outer_left = previous_white_end;
+            const int outer_right = pos;
+            previous_white_end = inner_right;
+
+            const int aperture = inner_right - inner_left + 1;
+            const int width = outer_right - outer_left;
+            const bool small_width = width <= 18;
+            if(outer_left < left || outer_right > right || aperture < 2 ||
+               (!small_width && ((row & 1) || aperture < 3)) ||
+               width < 5 || width > 29 || width * 10 < lane_width || width * 5 > 2 * lane_width ||
+               MAX(inner_left - outer_left - 1, outer_right - inner_right - 1) * 3 > width)
+                continue;
+
+            const int inset = aperture >= 3 ? 1 : 0;
+            const int first = MAX(left + 3, inner_left + inset);
+            const int end = MIN(right - 3, inner_right - inset);
+            for(int col = first; col <= end; col++)
+            {
+                if(zebra_mask[row][col] || col - (inner_left - 1) > 12 ||
+                   abs(inner_left + inner_right - 2 * col) > MAX(2, width / 4))
+                    continue;
+
+                TargetRaySpan n, f;
+                if(!target_ray_span(row, col, -1, 0, n) || !target_ray_span(row, col, 1, 0, f))
+                    continue;
+                const int height = f.outer_row - n.outer_row;
+                const bool small = small_width && height <= 11;
+                if((!small && ((row & 1) || aperture < 3)) ||
+                   height < 4 || height > 20 || width > 4 * height || height > 2 * width ||
+                   MAX(n.black_length, f.black_length) * 2 >= height ||
+                   abs(n.black_row + f.black_row - 2 * row) > MAX(2, height / 3) ||
+                   zebra_mask[n.black_row][col] || zebra_mask[f.black_row][col])
+                    continue;
+
+                if((row & 1) == 0 && aperture >= 3 &&
+                   target_has_diagonal_arcs(n.outer_row, f.outer_row, outer_left, outer_right, true))
+                {
+                    record_target_preview(row, col, width);
+                    return;
+                }
+                if(!small || small_row >= 0) continue;
+
+                // 小轮廓容易由赛道纹理凑出。四个方向均应有可见的亮暗落差。
+                const int center = IMG[row][col];
+                const int min_contrast = 8;
+                if(MIN(center, IMG[row][outer_left]) - IMG[row][inner_left - 1] < min_contrast ||
+                   MIN(center, IMG[row][outer_right]) - IMG[row][inner_right + 1] < min_contrast ||
+                   MIN(center, IMG[n.outer_row][col]) - IMG[n.black_row][col] < min_contrast ||
+                   MIN(center, IMG[f.outer_row][col]) - IMG[f.black_row][col] < min_contrast)
+                    continue;
+                if(!target_has_diagonal_arcs(n.outer_row, f.outer_row, outer_left, outer_right, true) &&
+                   !target_has_small_preview_arcs(n, f, outer_left, outer_right, inner_left, inner_right))
+                    continue;
+                small_row = row;
+                small_col = col;
+                small_candidate_width = width;
+            }
+        }
+    }
+    record_target_preview(small_row, small_col, small_candidate_width);
+}
+
+// 用黑色环带自身的中心和协方差消除椭圆的旋转及宽高比例。
+// 归一化后，椭圆像素到中心的距离接近；矩形尖角和杂散黑块偏离较大。
+static bool target_is_elliptic_band(const int *pixels, int count)
+{
+    double sum_row = 0.0, sum_col = 0.0;
+    double sum_rr = 0.0, sum_cc = 0.0, sum_rc = 0.0;
+    for(int i = 0; i < count; i++)
+    {
+        const int row = pixels[i] / IMG_W;
+        const int col = pixels[i] % IMG_W;
+        sum_row += row;
+        sum_col += col;
+        sum_rr += row * row;
+        sum_cc += col * col;
+        sum_rc += row * col;
+    }
+    const double center_row = sum_row / count;
+    const double center_col = sum_col / count;
+    const double rr = sum_rr / count - center_row * center_row;
+    const double cc = sum_cc / count - center_col * center_col;
+    const double rc = sum_rc / count - center_row * center_col;
+    const double determinant = rr * cc - rc * rc;
+    if(rr <= 0.0 || determinant <= 0.0) return false;
+
+    const double row_scale = 1.0 / sqrt(rr);
+    const double col_scale = sqrt(rr / determinant);
+    const double skew = rc / rr;
+    double squared_error = 0.0;
+    double corner_x = 0.0, corner_y = 0.0;
+    for(int i = 0; i < count; i++)
+    {
+        const double row = pixels[i] / IMG_W - center_row;
+        const double col = pixels[i] % IMG_W - center_col;
+        const double x = row * row_scale;
+        const double y = (col - skew * row) * col_scale;
+        const double xx = x * x, yy = y * y;
+        const double radius_squared = xx + yy;
+        const double radial_error = radius_squared - 2.0;
+        squared_error += radial_error * radial_error;
+        if(radius_squared <= 0.001) continue;
+        // 四个角会形成每 90 度重复的半径误差，斜着出现的矩形也能过滤。
+        const double weight = radial_error / (radius_squared * radius_squared);
+        corner_x += weight * (xx * xx - 6.0 * xx * yy + yy * yy);
+        corner_y += weight * (4.0 * x * y * (xx - yy));
+    }
+    const double corner_limit = count * 0.10;
+    return squared_error <= count * 0.36 &&
+        corner_x * corner_x + corner_y * corner_y <= corner_limit * corner_limit;
+}
+
 // 赛道归属只用第一遍搜线，以及候选上下方的原始白带。
 static bool target_can_repair(int first, int last, int left, int right)
 {
@@ -267,7 +514,7 @@ static bool target_can_repair(int first, int last, int left, int right)
  * @brief 圆环备用补线：允许环形黑线存在小断口，但四个方向都必须满足白黑白结构。
  * @note 只把椭圆外框内的非白像素加入掩膜，避免把圆环旁边的赛道外黑区填白。
  */
-static bool search_target_ray_fallback(TargetMaskBits use)
+static bool search_target_ray_fallback(TargetMaskBits use, bool report_found = false)
 {
     // 每隔两个像素检查一个可能的圆心，不再依赖“内部白块必须完全封闭”。
     // 圆环有反光缺口、内部白区与赛道连通时，原来的白块中心会偏离圆心；
@@ -341,23 +588,51 @@ static bool search_target_ray_fallback(TargetMaskBits use)
             int center_y2 = left + right;
             long long width2 = (long long)width * width;
             long long height2 = (long long)height * height;
+            const auto in_ellipse = [=](int r, int c) {
+                long long nx = 2LL * c - center_y2;
+                long long ny = 2LL * r - center_x2;
+                return nx * nx * height2 + ny * ny * width2 <= width2 * height2;
+            };
+            // 射线补救用于断环。已经判定为非制动候选的连通块不再被它升级。
+            const bool touches_rejected_shape =
+                (target_mask[ray_l.black_row][ray_l.black_col] & TARGET_NO_BRAKE) ||
+                (target_mask[ray_r.black_row][ray_r.black_col] & TARGET_NO_BRAKE) ||
+                (target_mask[ray_near.black_row][ray_near.black_col] & TARGET_NO_BRAKE) ||
+                (target_mask[ray_far.black_row][ray_far.black_col] & TARGET_NO_BRAKE);
+            const bool arc_support = use == TARGET_REPORT && !touches_rejected_shape &&
+                target_has_diagonal_arcs(near_row, far_row, left, right);
+            if(use == TARGET_REPORT && report_found && !arc_support) continue;
+            const auto is_mask_pixel = [=](int r, int c) {
+                return in_ellipse(r, c) &&
+                    (use == TARGET_REPORT ? !element_white[r][c] : IMG[r][c] <= binary_threshold);
+            };
             int masked = 0;
+            int stripe_pixels = 0;
             for(int r = near_row; r <= far_row; r++)
                 for(int c = left; c <= right; c++)
                 {
-                    long long nx = 2LL * c - center_y2;
-                    long long ny = 2LL * r - center_x2;
-                    if(nx * nx * height2 + ny * ny * width2 <= width2 * height2 &&
-                       (use == TARGET_REPORT ? !element_white[r][c] : IMG[r][c] <= binary_threshold))
+                    if(is_mask_pixel(r, c))
                     {
-                        target_mask[r][c] |= use;
                         masked++;
+                        if(zebra_mask[r][c]) stripe_pixels++;
                     }
                 }
 
-            if(masked >= (use == TARGET_REPORT ? 8 : 1)) return true;
+            if(masked < (use == TARGET_REPORT ? 8 : 1)) continue;
+            const bool brake_candidate = arc_support && stripe_pixels * 4 < masked;
+            if(use == TARGET_REPORT && report_found && !brake_candidate) continue;
+            for(int r = near_row; r <= far_row; r++)
+                for(int c = left; c <= right; c++)
+                    if(is_mask_pixel(r, c))
+                    {
+                        target_mask[r][c] |= use;
+                        if(brake_candidate && !zebra_mask[r][c]) target_mask[r][c] |= TARGET_BRAKE;
+                    }
+            if(use == TARGET_REPAIR || brake_candidate) return true;
+            // 本帧已有可补线的候选时，继续搜索真正能触发制动的圆环。
+            report_found = true;
         }
-    return false;
+    return report_found;
 }
 
 /**
@@ -371,6 +646,7 @@ static bool search_target_mask(void)
     static uint8_t black_seen[IMG_H][IMG_W];
     static int queue[IMG_H * IMG_W];
     bool report_mask_present = false;
+    bool brake_mask_present = false;
     for(int row = 0; row < IMG_H; row++)
         for(int col = 1; col < IMG_W - 1; col++)
         {
@@ -400,6 +676,7 @@ static bool search_target_mask(void)
 
             // 用黑区包围盒计算宽高，避免依赖可能丢失的纵向射线。
             int min_r = IMG_H, max_r = -1, min_c = IMG_W, max_c = -1;
+            int stripe_pixels = 0;
             for(int i = 0; i < count; i++)
             {
                 int rr = queue[i] / IMG_W, cc = queue[i] % IMG_W;
@@ -407,6 +684,7 @@ static bool search_target_mask(void)
                 if(rr > max_r) max_r = rr;
                 if(cc < min_c) min_c = cc;
                 if(cc > max_c) max_c = cc;
+                if(zebra_mask[rr][cc]) stripe_pixels++;
             }
             int bwidth = max_c - min_c;
             int bheight = max_r - min_r;
@@ -431,7 +709,11 @@ static bool search_target_mask(void)
                     continue;
             }
 
+            const bool brake_candidate = rays[2] >= 0 && stripe_pixels * 4 < count &&
+                target_is_elliptic_band(queue, count);
+            brake_mask_present |= brake_candidate;
             uint8_t use = TARGET_REPORT;
+            if(!brake_candidate) use |= TARGET_NO_BRAKE;
             report_mask_present = true;
             if(target_can_repair(min_r, max_r, min_c, max_c))
             {
@@ -439,10 +721,16 @@ static bool search_target_mask(void)
                 target_repair_applied = true;
             }
             for(int i = 0; i < count; i++)
-                target_mask[queue[i] / IMG_W][queue[i] % IMG_W] |= use;
+            {
+                const int r = queue[i] / IMG_W;
+                const int c = queue[i] % IMG_W;
+                target_mask[r][c] |= use;
+                if(brake_candidate && !zebra_mask[r][c]) target_mask[r][c] |= TARGET_BRAKE;
+            }
         }
 
-    if(!report_mask_present) report_mask_present = search_target_ray_fallback(TARGET_REPORT);
+    if(!brake_mask_present)
+        report_mask_present = search_target_ray_fallback(TARGET_REPORT, report_mask_present);
     // 白块误接到横臂时点数也可能很多，备用补线按候选几何逐个检查。
     if(!target_repair_applied) target_repair_applied = search_target_ray_fallback(TARGET_REPAIR);
     return report_mask_present;
@@ -459,6 +747,7 @@ static void search_zebra_mask(void)
     memset(zebra_mask, 0, sizeof(zebra_mask));
     memset(seen, 0, sizeof(seen));
     zebra_detected = false;
+    zebra_nearest_row = -1;
     const int min_white = 2;
     const int gap_limit = MAX(4, IMG_W / 12);
     for(int row = 0; row < IMG_H; row++)
@@ -901,13 +1190,24 @@ static void finish_target_near_path(bool allow_reuse)
 void Search()
 {
     variable_init();
+    image_use_lane_geometry = false;
+    image_special_path = false;
+    image_obstacle_path = false;
+    image_obstacle_ahead = false;
+    image_obstacle_near_side = 0;
+    image_obstacle_corridor = {};
     search_near_valid = false;
     target_detected = target_repair_applied = target_near_candidate = false;
+    target_center_row = -1;
+    target_approach_row = -1;
     target_path_reused = branch_path_rebuilt = false;
     memset(target_mask, 0, sizeof(target_mask));
     prepare_element_binary();
     search_zebra_mask();
     search_lane_edges(0);
+    // Read physical edges before any element can replace them with fitted points.
+    image_near_left_edge = obstacle_free_edge_at_near_row(edge_l, edge_num_l, 1);
+    image_near_right_edge = obstacle_free_edge_at_near_row(edge_r, edge_num_r, -1);
     int far_cutoff = search_far_branch_start();
 #ifdef IMAGE_RING_DIAGNOSTICS
     target_gate_rejections = 0;
@@ -926,13 +1226,37 @@ void Search()
     {
         // 用基线白块规则确认标志，之后重搜控制用边线。
         search_lane_edges(TARGET_REPORT);
-        for(int row = 0; row < edge_num_l && !target_detected; row++)
-            for(int col = edge_l[row].y; col <= edge_r[row].y; col++)
-                if(target_mask[row][col] & TARGET_REPORT)
+        int first = -1;
+        for(int row = 0; row <= edge_num_l; row++)
+        {
+            bool ring_row = false;
+            if(row < edge_num_l)
+            {
+                for(int col = edge_l[row].y; col <= edge_r[row].y; col++)
                 {
-                    target_detected = true;
+                    const uint8_t mask = target_mask[row][col];
+                    if(mask & TARGET_REPORT) target_detected = true;
+                    if(mask & TARGET_BRAKE)
+                    {
+                        ring_row = true;
+                        break;
+                    }
+                }
+            }
+            if(ring_row)
+            {
+                if(first < 0) first = row;
+            }
+            else if(first >= 0)
+            {
+                if(row - first >= 3)
+                {
+                    target_center_row = (first + row - 1) / 2;
                     break;
                 }
+                first = -1;
+            }
+        }
         search_lane_edges(target_repair_applied ? TARGET_REPAIR : 0);
     }
     else if(target_repair_applied)
@@ -964,15 +1288,52 @@ void Search()
         }
     }
 
+    // 补线掩膜沿用原规则。终点识别另外要求赛道内有成组条纹，
+    // 且条纹带在连续三行均占据足够宽度。
+    int stripe_rows = 0;
     for(int i = 0; i < MIN(edge_num_l, edge_num_r); i++)
-        for(int col = edge_l[i].y; col <= edge_r[i].y; col++)
-            if(zebra_mask[edge_l[i].x][col]) zebra_detected = true;
+    {
+        const int row = edge_l[i].x;
+        const int left = edge_l[i].y;
+        const int right = edge_r[i].y;
+        const int width = right - left + 1;
+        int stripes = 0, first = right, last = left, pixels = 0;
+        bool inside_stripe = false;
+        for(int col = left; col <= right; col++)
+        {
+            if(!zebra_mask[row][col])
+            {
+                inside_stripe = false;
+                continue;
+            }
+            zebra_detected = true;
+            if(!inside_stripe) stripes++;
+            inside_stripe = true;
+            first = MIN(first, col);
+            last = col;
+            pixels++;
+        }
+        if(width >= 18 && stripes >= 3 &&
+           (last - first + 1) * 100 >= width * 45 && pixels * 100 >= width * 12)
+        {
+            stripe_rows++;
+            if(stripe_rows == 3 && zebra_nearest_row < 0) zebra_nearest_row = row - 2;
+        }
+        else
+        {
+            stripe_rows = 0;
+        }
+    }
 
     if(target_detected)
         target_confirm_frames = MIN(target_confirm_frames + 1, TARGET_CONFIRM_FRAMES);
     else
         target_confirm_frames = 0;
     target_detected = target_confirm_frames >= TARGET_CONFIRM_FRAMES;
+    if(target_center_row >= 0)
+        target_brake_confirm_frames = MIN(target_brake_confirm_frames + 1, TARGET_BRAKE_CONFIRM_FRAMES);
+    else
+        target_brake_confirm_frames = 0;
 
     int outer_repairs = target_detected ? search_target_outer_edges() : 0;
     if(outer_repairs > 0) target_repair_applied = true;
@@ -997,9 +1358,18 @@ void Search()
         mid_points[i].x = edge_l[i].x;
         mid_points[i].y = (edge_l[i].y + edge_r[i].y) / 2;
     }
-    bool obstacle_path = search_obstacle_mid();
+    bool obstacle_path = zebra_nearest_row < 0 && !zebra_detected && search_obstacle_mid();
     bool crossroad_path = !obstacle_path && search_crossroad_mid();
     bool special_path = obstacle_path || crossroad_path;
+    image_special_path = special_path || target_detected || zebra_nearest_row >= 0;
+    image_obstacle_path = obstacle_path && !target_detected && zebra_nearest_row < 0;
+    if(!image_obstacle_path)
+    {
+        image_obstacle_near_side = 0;
+        image_obstacle_corridor = {};
+    }
+    image_obstacle_ahead = image_obstacle_path ||
+        (!image_special_path && !zebra_detected && search_obstacle_approach());
     if(!special_path && far_cutoff < mid_point_num) mid_point_num = far_cutoff;
     // 已确认靶环时，近端的宽度恢复交给环区修复；远场仍使用独立截断。
     branch_path_rebuilt = !special_path && !target_detected && search_branch_mid();
@@ -1031,6 +1401,11 @@ void Search()
         }
     }
     finish_target_near_path(!special_path && !zebra_detected && !branch_path_rebuilt && far_cutoff == IMG_H);
+    image_use_lane_geometry = !special_path && !branch_path_rebuilt &&
+        far_cutoff == IMG_H && !target_detected && !target_repair_applied &&
+        !target_path_reused && !zebra_detected;
+    if(!special_path && !branch_path_rebuilt) find_target_approach();
+    else target_preview_last_row = target_preview_last_col = -1;
 #ifdef IMAGE_RING_DIAGNOSTICS
     if(target_path_reused) path_fit_source = "history";
 #endif
@@ -1041,6 +1416,105 @@ void Search()
  * @note 以一侧边沿向外的台阶作为障碍块外沿，沿内角平滑过渡绕过障碍，
  *       校验白色区域连通性后输出新边界与中线。
  */
+// 初步发现单侧连续收窄，只通知控制器减速，仍由几何校验决定是否补线。
+static bool search_obstacle_approach(void)
+{
+    const int count = MIN(MIN(edge_num_l, edge_num_r), 79);
+    for(int side = 0; side < 2; side++)
+    {
+        const ImagePoint *edge = side == 0 ? edge_l : edge_r;
+        const ImagePoint *other = side == 0 ? edge_r : edge_l;
+        const int inward = side == 0 ? 1 : -1;
+        for(int row = 9; row + 5 < count; row++)
+        {
+            const int before = row - 5;
+            if(edge_l[before].y <= 0 || edge_r[before].y >= IMG_W - 1 ||
+               edge_r[row].y - edge_l[row].y < 12 ||
+               inward * (edge[row].y - edge[before].y) < 7 ||
+               inward * (edge[row + 3].y - edge[before].y) < 6 ||
+               abs(other[row + 3].y - other[before].y) > 4) continue;
+            const int end = MIN(count - 1, row + 22);
+            for(int j = row + 4; j <= end; j++)
+            {
+                if(abs(other[j].y - other[before].y) > MAX(5, (j - before) / 3)) break;
+                if(inward * (edge[j].y - edge[before].y) <= 3) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static int obstacle_face_room_at_row(const ImagePoint &face, const ImagePoint &other,
+                                    int row, int outward)
+{
+    const int width = outward * (face.y - other.y);
+    if(face.x != row || other.x != row || width < 8 ||
+       face.y <= 0 || face.y >= IMG_W - 1 || other.y <= 0 || other.y >= IMG_W - 1 ||
+       IMG[row][other.y - outward] > binary_threshold) return -1;
+
+    const int left = MIN(face.y, other.y), right = MAX(face.y, other.y);
+    for(int col = left; col <= right; col++)
+        if(IMG[row][col] <= binary_threshold || zebra_mask[row][col] || target_mask[row][col])
+            return -1;
+
+    const int room = 100 * outward * (face.y - IMAGE_CENTER_X) / width;
+    return MAX(0, MIN(100, room));
+}
+
+static int supported_obstacle_center(const ImagePoint *edge, const ImagePoint *other,
+                                     const ImagePoint *middle, int lower, int upper, int landing,
+                                     float slope, int outward, int &face_room_pct)
+{
+    face_room_pct = -1;
+    int sum = 0, rows = 0, min_room = 100;
+    const int end_margin = upper - lower >= 6 ? 1 : 0;
+    for(int row = lower + end_margin; row <= upper - end_margin; row++)
+    {
+        // 只看原赛道内、贴着内凹边沿的黑面。正常赛道外部的黑区不算障碍。
+        const int edge_col = edge[row].y;
+        const float normal = edge[landing].y + slope * (row - landing);
+        bool dark_face = outward * (normal - edge_col) >= 4.0f;
+        for(int offset = 1; dark_face && offset <= 3; offset++)
+        {
+            const int col = edge_col + outward * offset;
+            dark_face = col >= 0 && col < IMG_W && IMG[row][col] <= binary_threshold &&
+                        !zebra_mask[row][col] &&
+                        !(target_mask[row][col] & (TARGET_REPORT | TARGET_REPAIR | TARGET_BRAKE));
+        }
+        if(dark_face && abs(middle[row].y - edge_col) >= 6)
+        {
+            sum += middle[row].y;
+            const int room = obstacle_face_room_at_row(edge[row], other[row], row, outward);
+            min_room = MIN(min_room, room);
+            if(++rows == 5) break;
+        }
+        else
+        {
+            if(rows >= 3) break;
+            sum = rows = 0;
+            min_room = 100;
+        }
+    }
+    if(rows < 3) return -1;
+    face_room_pct = min_room;
+    return sum / rows;
+}
+
+static int obstacle_free_edge_at_near_row(const ImagePoint *other, int count, int outward)
+{
+    const int near_row = 8;
+    if(count <= near_row + 2) return -1;
+    const int near_col = other[near_row].y;
+    for(int row = near_row - 2; row <= near_row + 2; row++)
+    {
+        const int col = other[row].y;
+        if(other[row].x != row || col <= 0 || col >= IMG_W - 1 ||
+           abs(col - near_col) > 4 || !IS_WHITE(row, col) || IS_WHITE(row, col - outward))
+            return -1;
+    }
+    return near_col;
+}
+
 static bool search_obstacle_mid(void)
 {
     int count = MIN(IMG_H, MIN(edge_num_l, edge_num_r));
@@ -1095,6 +1569,7 @@ static bool search_obstacle_mid(void)
             if(!stable) continue;
 
             static int boundary[IMG_H];
+            float clearance_weight[IMG_H];
             const int blend = MAX(12, IMG_H / 4);  // 障碍内界与正常边界的过渡平滑宽度
             int trim = upper - lower >= 8 ? 2 : 0;
             float inner_slope = (float)(edge[upper - trim].y - edge[lower + trim].y) /
@@ -1108,9 +1583,13 @@ static bool search_obstacle_mid(void)
             for(int j = 0; j < count; j++)
             {
                 float inner = intercept + inner_slope * (j - lower);
-                int distance = j > upper ? j - upper : 0;
-                float t = MIN(1.0f, (float)distance / blend);
+                // 障碍所在行保留完整避让宽度，前后都平滑接回原边沿。
+                int distance = j < lower ? lower - j : MAX(0, j - upper);
+                // 进障碍前提前建立横移，离开后按原范围回中。
+                int transition = j < lower ? blend + 10 : blend;
+                float t = MIN(1.0f, (float)distance / transition);
                 float weight = 1 - t * t * (3 - 2 * t);
+                clearance_weight[j] = weight;
                 float value = edge[j].y + weight * (inner - edge[j].y);
                 // 保持在实测白色区间内，含两端角点。
                 int col = (int)floorf(value + 0.5f);
@@ -1124,6 +1603,9 @@ static bool search_obstacle_mid(void)
                 int l = side == 0 ? boundary[j] : edge_l[j].y;
                 int r = side == 1 ? boundary[j] : edge_r[j].y;
                 int mid = (l + r) / 2;
+                // 留出比几何中点更多的车身余量，窄通道内自动减小偏置。
+                const int margin = (int)(clearance_weight[j] * MIN(10, MAX(0, r - l - 16) / 5) + 0.5f);
+                mid += side == 0 ? margin : -margin;
                 if(l < 0 || r >= IMG_W || r - l < 8 ||
                    !IS_WHITE(j, l) || !IS_WHITE(j, r) || !IS_WHITE(j, mid)) break;
                 if(j > release && size > 0 &&
@@ -1182,11 +1664,22 @@ static bool search_obstacle_mid(void)
                 continue;
             }
 
+            int face_room_pct;
+            const int corridor_center = supported_obstacle_center(edge, other, middle, lower,
+                                      upper, landing, slope, outward, face_room_pct);
+            if(corridor_center >= 0)
+            {
+                image_obstacle_corridor.avoid_side = -outward;
+                image_obstacle_corridor.entry_row = lower;
+                image_obstacle_corridor.center = corridor_center;
+                image_obstacle_corridor.face_room_pct = face_room_pct;
+            }
             for(int j = 0; j < size; j++)
             {
                 edge_l[j] = left[j]; edge_r[j] = right[j]; mid_points[j] = middle[j];
             }
             edge_num_l = edge_num_r = mid_point_num = size;
+            if(lower <= 16 && upper >= 5) image_obstacle_near_side = side == 0 ? 1 : -1;
             return true;
         }
     }
@@ -2712,6 +3205,9 @@ static void search_curve_mid(void)
  */
 void calcTurningCenter(void)
 {
+    image_straight_center = -1.0f;
+    image_straight_slope = 0.0f;
+    image_small_curve = image_special_path ? -1 : 0;
 #ifdef IMAGE_RING_DIAGNOSTICS
     turning_center_unfiltered = turning_center_filter_input = -1;
 #endif
@@ -2738,6 +3234,7 @@ void calcTurningCenter(void)
     int middle_count = 0;
     int far_sum = 0;
     int far_count = 0;
+    int near_rows = 0, middle_rows = 0, far_rows = 0;
     int used_point_count = 0;
 
     for(int i = 0; i < mid_point_num; i++)
@@ -2759,16 +3256,19 @@ void calcTurningCenter(void)
         if(mid_points[i].x <= 18)
         {
             near_sum += mid_points[i].y;
+            near_rows += mid_points[i].x;
             near_count++;
         }
         else if(mid_points[i].x < 35)
         {
             middle_sum += mid_points[i].y;
+            middle_rows += mid_points[i].x;
             middle_count++;
         }
         else if(mid_points[i].x >= 35)
         {
             far_sum += mid_points[i].y;
+            far_rows += mid_points[i].x;
             far_count++;
         }
     }
@@ -2795,6 +3295,8 @@ void calcTurningCenter(void)
         }
         return;
     }
+    const bool reacquired_path = image_near_lost_frames > 0;
+    if(image_near_lost_frames >= 2) image_reacquire_frames = 0;
     image_near_lost_frames = 0;
     bool geometry_available = near_count >= 6 && middle_count >= 5 && far_count >= 6;
     bool geometry_consistent = true;
@@ -2817,6 +3319,40 @@ void calcTurningCenter(void)
         if(image_path_heading < -60) image_path_heading = -60;
         if(image_path_curvature > 60) image_path_curvature = 60;
         image_path_confidence = geometry_consistent ? 90 : 25;
+
+        if(image_use_lane_geometry && near_count >= 8 && middle_count >= 7 && far_count >= 7)
+        {
+            // 比较每段的斜率而不是远近位置差。车身斜对直道时，两段的
+            // 斜率接近；真实弯道才会在图像里逐渐改变斜率。
+            const float nx = (float)near_rows / near_count;
+            const float mx = (float)middle_rows / middle_count;
+            const float fx = (float)far_rows / far_count;
+            const float ny = (float)near_sum / near_count;
+            const float my = (float)middle_sum / middle_count;
+            const float fy = (float)far_sum / far_count;
+            if(mx - nx >= 9.0f && fx - mx >= 9.0f)
+            {
+                const float near_slope = (my - ny) / (mx - nx);
+                const float far_slope = (fy - my) / (fx - mx);
+                const float slope_max = MAX(fabsf(near_slope), fabsf(far_slope));
+                const float shape_change = fabsf(far_slope - near_slope) * 18.0f;
+                if(geometry_consistent && shape_change <= 2.0f && slope_max <= 0.42f &&
+                   fabsf(ny - IMAGE_CENTER_X) <= 24.0f)
+                {
+                    // 直道瞄准固定的近中段行，避免远端的偏移改变舵量。
+                    image_straight_center = ny + near_slope * (20.0f - nx);
+                    image_straight_slope = near_slope;
+                }
+                else if(slope_max <= 0.48f && shape_change >= 2.6f)
+                {
+                    if(near_slope * far_slope < 0.0f &&
+                       fabsf(near_slope) >= 0.12f && fabsf(far_slope) >= 0.12f)
+                        image_small_curve = 2;
+                    else if(geometry_consistent && shape_change <= 6.0f)
+                        image_small_curve = 1;
+                }
+            }
+        }
     }
     else
     {
@@ -2829,10 +3365,27 @@ void calcTurningCenter(void)
     if(weight_sum > 0)
     {
         int raw_center = weighted_sum / weight_sum;
+        const bool ring_alignment_path = (target_center_row >= 0 || target_approach_row >= 0) &&
+            !zebra_detected &&
+            near_count >= 6 && middle_count >= 5 && abs(middle_center - near_center) <= 12;
+        if(image_obstacle_path || ring_alignment_path)
+        {
+            // 优先沿近中段通道对正，避免追随远端或圆环中心。
+            const int local_center = (2 * near_sum + middle_sum) / (2 * near_count + middle_count);
+            raw_center = local_center + MAX(-5, MIN(5, raw_center - local_center));
+            if(image_obstacle_corridor.avoid_side != 0 && image_obstacle_near_side == 0 &&
+               image_obstacle_corridor.entry_row <= TURN_HEIGHT)
+            {
+                // 障碍尚在前方时，向已验证的可行通道补一点预瞄，不向黑块补偿。
+                const int side = image_obstacle_corridor.avoid_side;
+                const int toward_corridor = side * (image_obstacle_corridor.center - raw_center);
+                raw_center += side * MIN(10, MAX(0, toward_corridor));
+            }
+        }
 
         // 三段几何不连续时，不让远端错误分支直接主导控制中心。保留近端和
         // 中段的可信方向，并只允许远端贡献最多 6 像素的有限修正。
-        if(geometry_available && !geometry_consistent)
+        else if(geometry_available && !geometry_consistent)
         {
             int trusted_center = (3 * near_center + 2 * middle_center) / 5;
             int far_influence = raw_center - trusted_center;
@@ -2854,7 +3407,8 @@ void calcTurningCenter(void)
         // 普通赛道使用远近中线差作有限预瞄补偿。直道时远近中线接近，
         // 补偿自然为 0；弯道远端先偏移，可提前给出转向量，减少入弯滞后。
         // 圆环和斑马线附近关闭该补偿，保持已经验证稳定的特殊元素逻辑。
-        if(!target_repair_applied && !target_path_reused && !zebra_detected &&
+        if(!image_obstacle_path && !ring_alignment_path && !target_repair_applied &&
+           !target_path_reused && !zebra_detected &&
            geometry_available && geometry_consistent)
         {
             int preview_error = far_center - near_center;
@@ -2879,6 +3433,7 @@ void calcTurningCenter(void)
         static int straight_raw_1 = IMAGE_CENTER_X;
         static int straight_raw_2 = IMAGE_CENTER_X;
         static int straight_filter_frames = 0;
+        if(reacquired_path) straight_filter_frames = 0;
         bool stable_straight_geometry = geometry_available && geometry_consistent &&
                                         abs(image_path_heading) <= 4 &&
                                         image_path_curvature <= 3;
@@ -2886,7 +3441,7 @@ void calcTurningCenter(void)
 #ifdef IMAGE_RING_DIAGNOSTICS
         turning_center_unfiltered = raw_center;
 #endif
-        if(stable_straight_geometry &&
+        if(stable_straight_geometry && !image_obstacle_path &&
            !target_repair_applied && !target_path_reused && !zebra_detected)
         {
             // 刚出弯的前两帧直接放行，确保快速回正；确认连续直道后再
@@ -2911,11 +3466,32 @@ void calcTurningCenter(void)
         // 圆环掩膜会随距离和视角逐帧变化。若直接把每帧结果送给舵机，
         // 中线的单帧反向跳动会被 D 项放大成明显抖动。圆环附近只限制
         // “方向突然反转”的变化；连续同方向变化仍允许快速跟随，不拖慢转弯。
-        static int filtered_center = IMAGE_CENTER_X;
+        // 丢线阶段也会修改 turning_center，恢复时从实际已输出的位置继续。
+        if(image_reacquire_frames >= 0)
+        {
+            if(near_count >= 6 && image_path_confidence >= 55)
+            {
+                if(image_reacquire_frames == 1 && abs(near_center - image_reacquire_center) <= 12)
+                    image_reacquire_frames = -1;
+                else image_reacquire_frames = 1;
+                image_reacquire_center = near_center;
+            }
+            else image_reacquire_frames = 0;
+            if(image_reacquire_frames >= 0) image_path_confidence = MIN(image_path_confidence, 25);
+        }
+
+        int filtered_center = turning_center;
         static int last_raw_center = IMAGE_CENTER_X;
         static int last_raw_delta = 0;
         static int jump_candidate_direction = 0;
         static int jump_candidate_frames = 0;
+        if(reacquired_path)
+        {
+            last_raw_center = raw_center;
+            last_raw_delta = 0;
+            jump_candidate_direction = 0;
+            jump_candidate_frames = 0;
+        }
 
 #ifdef IMAGE_RING_DIAGNOSTICS
         turning_center_filter_input = raw_center;
@@ -2949,7 +3525,7 @@ void calcTurningCenter(void)
             {
                 if(delta_direction == jump_candidate_direction)
                 {
-                    jump_candidate_frames++;
+                    if(jump_candidate_frames < 2) jump_candidate_frames++;
                 }
                 else
                 {
@@ -2963,7 +3539,8 @@ void calcTurningCenter(void)
                 jump_candidate_frames = 0;
             }
 
-            int max_step = geometry_consistent ? 18 : 6;
+            int max_step = (geometry_available && geometry_consistent &&
+                            image_path_confidence >= 30) ? 18 : 6;
             int near_delta = near_center - filtered_center;
             bool near_supports_jump = near_count >= 6 &&
                                       near_delta * delta > 0 &&
@@ -2973,25 +3550,33 @@ void calcTurningCenter(void)
                 (filtered_center - IMAGE_CENTER_X) < 0 &&
                 abs(raw_center - IMAGE_CENTER_X) > 8 &&
                 abs(filtered_center - IMAGE_CENTER_X) > 8;
+            const int new_error = raw_center - IMAGE_CENTER_X;
+            const int near_error = near_center - IMAGE_CENTER_X;
+            const int middle_error = middle_center - IMAGE_CENTER_X;
+            const bool confirmed_reversal = crosses_track_center && !image_special_path &&
+                !zebra_detected && image_path_confidence >= 60 && near_count >= 8 && middle_count >= 5 &&
+                abs(near_error) >= 4 && abs(middle_error) >= 4 &&
+                near_error * new_error > 0 && middle_error * new_error > 0 &&
+                ((geometry_available && geometry_consistent) || jump_candidate_frames >= 2);
 
-            // 单帧跨越赛道中心、或者一次跳动超过 24 像素时，先小幅跟随；
-            // 连续两帧方向一致或近端中线也支持该方向后再快速放行。
-            if(!near_supports_jump && jump_candidate_frames < 2)
+            if(confirmed_reversal)
             {
-                if(crosses_track_center)
-                {
-                    max_step = MIN(max_step, 4);
-                }
-                else if(abs(delta) > 24)
-                {
-                    max_step = MIN(max_step, 6);
-                }
+                // 近中段共同支持反打。先给新方向小幅舵量，余下偏差再正常跟随。
+                filtered_center = IMAGE_CENTER_X + MAX(-12, MIN(new_error, 12));
+                jump_candidate_direction = 0;
+                jump_candidate_frames = 0;
             }
-
-            if(delta > max_step) delta = max_step;
-            if(delta < -max_step) delta = -max_step;
-            if(abs(delta) <= 1) delta = 0;
-            filtered_center += delta;
+            else
+            {
+                // 未确认的跨侧跳变仍限制幅度，避免单帧杂线直接反打。
+                if(!near_supports_jump && jump_candidate_frames < 2)
+                {
+                    if(crosses_track_center) max_step = MIN(max_step, 4);
+                    else if(abs(delta) > 24) max_step = MIN(max_step, 6);
+                }
+                delta = MAX(-max_step, MIN(delta, max_step));
+                if(abs(delta) > 1) filtered_center += delta;
+            }
             turning_center = filtered_center;
             last_raw_delta = 0;
         }
@@ -3006,13 +3591,11 @@ void calcTurningCenter(void)
 void Image_DrawOverlay(void)
 {
     cv::Mat display;
-    #ifdef DEBUG
-    // cv::cvtColor(binaryFrame, display, cv::COLOR_GRAY2BGR); // 在二值化图像上绘制
-    cv::cvtColor(grayFrame, display, cv::COLOR_GRAY2BGR); // 在灰度图上绘制
-    #else
-    // cv::cvtColor(g_binary_frame, display, cv::COLOR_GRAY2BGR); // 在二值化图像上绘制
-    cv::cvtColor(g_gray_frame, display, cv::COLOR_GRAY2BGR); // 在灰度图上绘制
-    #endif
+#ifdef DEBUG
+    cv::cvtColor(grayFrame, display, cv::COLOR_GRAY2BGR);
+#else
+    cv::cvtColor(g_gray_frame, display, cv::COLOR_GRAY2BGR);
+#endif
 
     const cv::Scalar red(0, 0, 255);
     const cv::Scalar green(0, 255, 0);
@@ -3057,7 +3640,23 @@ void Image_DrawOverlay(void)
     // 显示坐标直接以左上角为原点，无需进行赛道行号的上下翻转。
     if(target_detected)
         cv::circle(display, cv::Point(12, 12), 8, green, 2, cv::LINE_AA);
-    if(zebra_detected)
+    if(target_detected && target_center_row >= 0)
+    {
+        int left = IMG_W, right = -1;
+        for(int col = 0; col < IMG_W; col++)
+            if(target_mask[target_center_row][col] & TARGET_BRAKE)
+            {
+                left = MIN(left, col);
+                right = col;
+            }
+        if(right >= left)
+        {
+            // 橙色标记指出实际通过制动筛选的位置，便于复现误识别。
+            const cv::Point center((left + right) / 2, IMG_H - 1 - target_center_row);
+            cv::circle(display, center, 6, cv::Scalar(0, 165, 255), 2, cv::LINE_AA);
+        }
+    }
+    if(zebra_nearest_row >= 0)
         cv::putText(display, "zebra", cv::Point(target_detected ? 26 : 4, 16),
                     cv::FONT_HERSHEY_SIMPLEX, 0.45, green, 1, cv::LINE_AA);
 
@@ -3083,7 +3682,9 @@ int Image_Init(void)
     target_previous_count = 0;
     target_reuse_frames = 0;
     target_confirm_frames = 0;
+    target_brake_confirm_frames = 0;
     target_detected = zebra_detected = false;
+    zebra_nearest_row = -1;
     if(Camera_Init() != 0)
     {
         return -1;
@@ -3092,7 +3693,14 @@ int Image_Init(void)
     image_path_heading = 0;
     image_path_curvature = 0;
     image_path_confidence = 0;
+    image_obstacle_path = false;
+    image_obstacle_ahead = false;
+    image_obstacle_near_side = 0;
+    image_obstacle_corridor = {};
+    image_near_left_edge = image_near_right_edge = -1;
     image_near_lost_frames = 0;
+    image_reacquire_frames = -1;
+    target_approach_row = target_preview_last_row = target_preview_last_col = -1;
     return 0;
 }
 
@@ -3103,13 +3711,16 @@ int Image_Init(void)
  */
 int Image_Update(void)
 {
+    zebra_nearest_row = -1;
     // 采集图像
     if(Camera_ReadFrame(&g_raw_frame) != 0 || g_raw_frame.empty())
     {
         target_previous_count = 0;
         target_reuse_frames = 0;
         target_confirm_frames = 0;
+        target_brake_confirm_frames = 0;
         target_detected = zebra_detected = false;
+        target_approach_row = target_preview_last_row = target_preview_last_col = -1;
         return -1;
     }
 
@@ -3172,6 +3783,21 @@ int Image_GetPathInfo(ImagePathInfo *info)
     info->heading = image_path_heading;
     info->curvature = image_path_curvature;
     info->confidence = image_path_confidence;
+    info->straight_center = image_straight_center;
+    info->straight_slope = image_straight_slope;
+    info->small_curve = image_small_curve;
+    info->obstacle_path = image_obstacle_path;
+    info->obstacle_ahead = image_obstacle_ahead;
+    info->obstacle_near_side = image_obstacle_near_side;
+    info->obstacle_avoid_side = image_obstacle_corridor.avoid_side;
+    info->obstacle_entry_row = image_obstacle_corridor.entry_row;
+    const bool trust_near_edges = !zebra_detected && zebra_nearest_row < 0 &&
+        !target_detected && !target_repair_applied && !target_path_reused &&
+        (!image_special_path || image_obstacle_path);
+    info->near_left_edge = trust_near_edges ? image_near_left_edge : -1;
+    info->near_right_edge = trust_near_edges ? image_near_right_edge : -1;
+    info->obstacle_face_room_pct = trust_near_edges && image_obstacle_path ?
+        image_obstacle_corridor.face_room_pct : -1;
     return 0;
 }
 
@@ -3184,13 +3810,34 @@ int Image_IsTargetDetected(void)
     return target_detected ? 1 : 0;
 }
 
+int Image_GetTargetRow(void)
+{
+    return target_detected && target_brake_confirm_frames >= TARGET_BRAKE_CONFIRM_FRAMES ?
+        target_center_row : -1;
+}
+
+int Image_GetTargetCandidateRow(void)
+{
+    return target_center_row;
+}
+
+int Image_GetTargetApproachRow(void)
+{
+    return target_approach_row;
+}
+
 /**
  * @brief 获取当前帧的斑马线识别结果。
- * @retval 非 0 表示当前帧识别到斑马线，0 表示未识别到。
+ * @retval 非 0 表示当前帧赛道内检测到满足宽度和连续性要求的条纹。
  */
 int Image_IsZebraDetected(void)
 {
-    return zebra_detected ? 1 : 0;
+    return zebra_nearest_row >= 0 ? 1 : 0;
+}
+
+int Image_GetZebraNearestRow(void)
+{
+    return zebra_nearest_row;
 }
 
 /**

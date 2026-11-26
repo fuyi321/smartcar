@@ -26,6 +26,18 @@ typedef struct {
     int heading;
     int curvature;
     int confidence;
+    // Offline compatibility fields; the vehicle-side layout is not verified.
+    float straight_center;
+    float straight_slope;
+    int small_curve;
+    bool obstacle_path;
+    bool obstacle_ahead;
+    int obstacle_near_side;
+    int obstacle_avoid_side;
+    int obstacle_entry_row;
+    int near_left_edge;
+    int near_right_edge;
+    int obstacle_face_room_pct;
 } ImagePathInfo;
 
 extern uint8_t g_VideoImageData[MAX_VIDEO_LINE][MAX_VIDEO_POINT];
