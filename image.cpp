@@ -1,4 +1,4 @@
-﻿#include "image.h"
+#include "image.h"
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
@@ -74,6 +74,7 @@ static void variable_init(void)
 }
 
 static void search_curve_mid(void); // 弯道优化模块
+static bool search_near_exit(int far_cutoff);
 static bool search_near_mid(void);  // 单边缺失时，按直道参考半宽补偿
 static bool search_crossroad_mid(void); // 十字路口补线模块
 static int search_median(int a, int b, int c);
@@ -1372,12 +1373,15 @@ void Search()
         (!image_special_path && !zebra_detected && search_obstacle_approach());
     if(!special_path && far_cutoff < mid_point_num) mid_point_num = far_cutoff;
     // 已确认靶环时，近端的宽度恢复交给环区修复；远场仍使用独立截断。
-    branch_path_rebuilt = !special_path && !target_detected && search_branch_mid();
+    const bool near_exit = !image_special_path && !target_repair_applied && !zebra_detected &&
+                           search_near_exit(far_cutoff);
+    search_near_valid = near_exit;
+    branch_path_rebuilt = !near_exit && !special_path && !target_detected && search_branch_mid();
 #ifdef IMAGE_RING_DIAGNOSTICS
     path_fit_source = obstacle_path ? "obstacle" : crossroad_path ? "crossroad" :
-                      branch_path_rebuilt ? "branch" : "row_mid";
+                      near_exit ? "near_exit" : branch_path_rebuilt ? "branch" : "row_mid";
 #endif
-    if(!special_path && !branch_path_rebuilt)
+    if(!near_exit && !special_path && !branch_path_rebuilt)
     {
         // 整段修复已经建立连续的双边通道，直接使用其逐行中点。
         if(outer_repairs == 0) search_near_valid = search_near_mid();
@@ -1400,7 +1404,7 @@ void Search()
 #endif
         }
     }
-    finish_target_near_path(!special_path && !zebra_detected && !branch_path_rebuilt && far_cutoff == IMG_H);
+    finish_target_near_path(!near_exit && !special_path && !zebra_detected && !branch_path_rebuilt && far_cutoff == IMG_H);
     image_use_lane_geometry = !special_path && !branch_path_rebuilt &&
         far_cutoff == IMG_H && !target_detected && !target_repair_applied &&
         !target_path_reused && !zebra_detected;
@@ -2037,6 +2041,122 @@ static bool search_near_straight_clip(const bool *valid_l, const bool *valid_r,
     return max_error <= (double)edge_tol;
 }
 
+static bool fit_near_exit(int bx, int by, float guide)
+{
+    // A：第0行已选白段中点，不使用直道半宽外推。
+    float ay = (edge_l[0].y + edge_r[0].y) * 0.5f;
+    int ayi = (int)floorf(ay + 0.5f);
+    if(ayi < 0 || ayi >= IMG_W || !search_near_selected_white(0, ayi))
+    {
+        return false;
+    }
+
+    // C：A、B 中间高度；半行高度用邻行白段边界线性插值，保持左右镜像对称。
+    float cx = bx * 0.5f;
+    int c0 = (int)floorf(cx);
+    int c1 = (int)ceilf(cx);
+    if(c0 < 0 || c1 >= MIN(edge_num_l, edge_num_r))
+    {
+        return false;
+    }
+    float lc = (edge_l[c0].y + edge_l[c1].y) * 0.5f;
+    float rc = (edge_r[c0].y + edge_r[c1].y) * 0.5f;
+    float cy = guide >= 0.0f ? guide : (lc + rc) * 0.5f;
+    int c0y = (edge_l[c0].y + edge_r[c0].y) / 2;
+    int c1y = (edge_l[c1].y + edge_r[c1].y) / 2;
+    if(!search_near_selected_white(c0, c0y) || !search_near_selected_white(c1, c1y))
+    {
+        return false;
+    }
+
+    // C 在 A->B 弦上的无量纲位置 q=(C.y-A.y)/(B.y-A.y)。
+    // q 落在 [0.25, 0.75] 时，二次曲线起末端朝向 B 的纵向增量同号，
+    // 避免起点先向弯外摆；只把原始观测 C.y 投影到最近可行值，C.x 与 B 不变。
+    float chord = (float)by - ay;
+    if(fabsf(chord) < 1.0f)
+    {
+        return false;
+    }
+    float qlo = ay + chord * 0.25f;
+    float qhi = ay + chord * 0.75f;
+    if(qlo > qhi)
+    {
+        float swap = qlo;
+        qlo = qhi;
+        qhi = swap;
+    }
+    if(cy < qlo) cy = qlo;
+    if(cy > qhi) cy = qhi;
+
+    // x 坐标互异是必要条件；B 太短或三点退化时保持原有安全回退。
+    if(bx < 8 || cx < 3.0f || (bx - cx) < 3.0f)
+    {
+        return false;
+    }
+    if(bx + 1 > MAX_MID_POINT_NUM)
+    {
+        return false;
+    }
+
+    // y = a*x*x + b*x + c；A.x=0，故 c=A.y，再代入 C、B 解 a、b。
+    float c = ay;
+    float dyc = cy - c;
+    float dyb = (float)by - c;
+    float den = cx * (float)bx * (cx - (float)bx);
+    if(fabsf(den) < 0.001f)
+    {
+        return false;
+    }
+    float a = (dyc * (float)bx - dyb * cx) / den;
+    float b = (dyc - a * cx * cx) / cx;
+
+    static int curve_y[IMG_H];
+    int count = 0;
+    int direction = by > ay ? 1 : -1;
+    curve_y[count++] = ayi;
+    for(int x = 1; x <= bx; x++)
+    {
+        float y = a * (float)x * (float)x + b * (float)x + c;
+        int yi = (int)floorf(y + 0.5f);
+        if(yi < 0 || yi >= IMG_W || !search_near_selected_white(x, yi))
+        {
+            return false;
+        }
+        // 整数输出及相邻线段都必须在白区内，不能跨真实黑色边线。
+        int previous = curve_y[count - 1];
+        int dx = 1, dy = yi - previous;
+        if(dy * direction < 0)
+        {
+            return false; // 浮点/取整误差不得造成朝向 B 的反向增量。
+        }
+        int steps = MAX(2, (int)ceilf(3.0f * sqrtf((float)(dx * dx + dy * dy))));
+        for(int j = 1; j <= steps; j++)
+        {
+            float t = (float)j / steps;
+            int sx = (int)floorf((float)(x - 1) + t * dx + 0.5f);
+            int sy = (int)floorf((float)previous + t * dy + 0.5f);
+            if(!search_near_selected_white(sx, sy))
+            {
+                return false;
+            }
+        }
+        curve_y[count++] = yi;
+    }
+    // B 是三点插值端点，浮点误差超过半像素说明拟合退化。
+    if(count != bx + 1 || curve_y[count - 1] != by)
+    {
+        return false;
+    }
+
+    mid_point_num = count;
+    for(int i = 0; i < count; i++)
+    {
+        mid_points[i].x = i;
+        mid_points[i].y = curve_y[i];
+    }
+    return true;
+}
+
 /**
  * @brief 近弯三点二次拟合：A=底部第一行已选白段中点，B=丢边侧边框连续白竖段中点，
  *        C=中间高度已选白段中点；三点均为插值点，拟合 y=a*x*x+b*x+c。
@@ -2140,128 +2260,10 @@ static bool search_near_three_point(const bool *valid_l, const bool *valid_r, in
         return false;
     }
 
-    // A：第0行已选白段中点，不使用直道半宽外推。
-    float ay = (edge_l[0].y + edge_r[0].y) * 0.5f;
-    int ayi = (int)floorf(ay + 0.5f);
-    if(ayi < 0 || ayi >= IMG_W || !search_near_selected_white(0, ayi))
-    {
-        return false;
-    }
-
-    // C：A、B 中间高度；半行高度用邻行白段边界线性插值，保持左右镜像对称。
-    float cx = bx * 0.5f;
-    int c0 = (int)floorf(cx);
-    int c1 = (int)ceilf(cx);
-    if(c0 < 0 || c1 >= row_num)
-    {
-        return false;
-    }
-    float lc = (edge_l[c0].y + edge_l[c1].y) * 0.5f;
-    float rc = (edge_r[c0].y + edge_r[c1].y) * 0.5f;
-    float cy = (lc + rc) * 0.5f;
-    int c0y = (edge_l[c0].y + edge_r[c0].y) / 2;
-    int c1y = (edge_l[c1].y + edge_r[c1].y) / 2;
-    if(!search_near_selected_white(c0, c0y) || !search_near_selected_white(c1, c1y))
-    {
-        return false;
-    }
-
-    // C 在 A->B 弦上的无量纲位置 q=(C.y-A.y)/(B.y-A.y)。
-    // q 落在 [0.25, 0.75] 时，二次曲线起末端朝向 B 的纵向增量同号，
-    // 避免起点先向弯外摆；只把原始观测 C.y 投影到最近可行值，C.x 与 B 不变。
-    float chord = (float)by - ay;
-    if(fabsf(chord) < 1.0f)
-    {
-        return false;
-    }
-    float qlo = ay + chord * 0.25f;
-    float qhi = ay + chord * 0.75f;
-    if(qlo > qhi)
-    {
-        float swap = qlo;
-        qlo = qhi;
-        qhi = swap;
-    }
-    if(cy < qlo) cy = qlo;
-    if(cy > qhi) cy = qhi;
-
-    // x 坐标互异是必要条件；B 太短或三点退化时保持原有安全回退。
-    if(bx < 8 || cx < 3.0f || (bx - cx) < 3.0f)
-    {
-        return false;
-    }
-    if(bx + 1 > MAX_MID_POINT_NUM)
-    {
-        return false;
-    }
-
-    // y = a*x*x + b*x + c；A.x=0，故 c=A.y，再代入 C、B 解 a、b。
-    float c = ay;
-    float dyc = cy - c;
-    float dyb = (float)by - c;
-    float den = cx * (float)bx * (cx - (float)bx);
-    if(fabsf(den) < 0.001f)
-    {
-        return false;
-    }
-    float a = (dyc * (float)bx - dyb * cx) / den;
-    float b = (dyc - a * cx * cx) / cx;
-
-    static int curve_y[IMG_H];
-    int count = 0;
-    int direction = by > ay ? 1 : -1;
-    curve_y[count++] = ayi;
-    for(int x = 1; x <= bx; x++)
-    {
-        float y = a * (float)x * (float)x + b * (float)x + c;
-        int yi = (int)floorf(y + 0.5f);
-        if(yi < 0 || yi >= IMG_W || !search_near_selected_white(x, yi))
-        {
-            return false;
-        }
-        // 整数输出及相邻线段都必须在白区内，不能跨真实黑色边线。
-        int previous = curve_y[count - 1];
-        int dx = 1, dy = yi - previous;
-        if(dy * direction < 0)
-        {
-            return false; // 浮点/取整误差不得造成朝向 B 的反向增量。
-        }
-        int steps = MAX(2, (int)ceilf(3.0f * sqrtf((float)(dx * dx + dy * dy))));
-        for(int j = 1; j <= steps; j++)
-        {
-            float t = (float)j / steps;
-            int sx = (int)floorf((float)(x - 1) + t * dx + 0.5f);
-            int sy = (int)floorf((float)previous + t * dy + 0.5f);
-            if(!search_near_selected_white(sx, sy))
-            {
-                return false;
-            }
-        }
-        curve_y[count++] = yi;
-    }
-    // B 是三点插值端点，浮点误差超过半像素说明拟合退化。
-    if(count != bx + 1 || curve_y[count - 1] != by)
-    {
-        return false;
-    }
-
-    mid_point_num = count;
-    for(int i = 0; i < count; i++)
-    {
-        mid_points[i].x = i;
-        mid_points[i].y = curve_y[i];
-    }
-    return true;
+    return fit_near_exit(bx, by, -1.0f);
 }
 
-/**
- * @brief 单边缺失时，用对应行的参考半宽估计引导点。
- * @note 参考图为 160x97，行号从底部向上；相机位置或 ROI 改变后必须重新标定。
- */
-static bool search_near_mid(void)
-{
-    // -1 表示参考图该行被裁切，没有可靠半宽；不猜测、不向图像边框夹紧。
-    static const float half_width[97] = {
+static const float half_width[97] = {
         -1.0f, -1.0f, -1.0f, -1.0f, 69.0f, 68.0f, 68.0f, 67.0f, 67.0f, 66.5f,
         66.0f, 65.0f, 64.5f, 64.0f, 63.5f, 63.0f, 62.5f, 61.5f, 61.5f, 60.5f,
         59.5f, 59.5f, 58.5f, 58.0f, 57.5f, 57.0f, 56.5f, 56.0f, 55.0f, 54.5f,
@@ -2273,6 +2275,53 @@ static bool search_near_mid(void)
         22.0f, 22.0f, 20.5f, 20.0f, 19.5f, 18.5f, 18.5f, 17.5f, 17.0f, 16.5f,
         15.5f, 15.0f, 14.5f, 14.5f, 13.5f, 12.5f, 13.0f
     };
+
+// Confirm a near side opening from the physical edge on the opposite side.
+// Rows increase away from the car. A straight clipped lane lacks the
+// sustained lateral displacement towards the opening tested below.
+static bool search_near_exit(int far_cutoff)
+{
+    if(IMG_W != 160 || IMG_H != 97) return false;
+    const int rows = MIN(edge_num_l, edge_num_r);
+    for(int direction : {-1, 1})
+    {
+        const int border = direction < 0 ? 0 : IMG_W - 1;
+        const ImagePoint *lost = direction < 0 ? edge_l : edge_r;
+        const ImagePoint *seen = direction < 0 ? edge_r : edge_l;
+        for(int row = 0; row < rows && row < IMG_H / 3; )
+        {
+            if(lost[row].y != border) { ++row; continue; }
+            const int first = row;
+            while(row < rows && lost[row].y == border) ++row;
+            const int last = row - 1;
+            if(last - first < IMG_H / 4) continue;
+            const int exit_row = (first + last) / 2;
+            if(exit_row >= far_cutoff) continue;
+            const int late = (exit_row + last) / 2;
+            if(direction * (seen[exit_row].y - seen[first].y) < IMG_W / 12 ||
+               direction * (seen[late].y - seen[exit_row].y) < IMG_W / 20) continue;
+
+            bool reliable = true;
+            for(int r = first; r <= late; ++r)
+                if(seen[r].y <= 0 || seen[r].y >= IMG_W - 1) reliable = false;
+            if(!reliable) continue;
+            const int guide_row = exit_row / 2;
+            float guide = -1.0f;
+            if(guide_row >= first && half_width[guide_row] > 0.0f)
+                guide = seen[guide_row].y + direction * half_width[guide_row];
+            if(fit_near_exit(exit_row, border, guide)) return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief 单边缺失时，用对应行的参考半宽估计引导点。
+ * @note 参考图为 160x97，行号从底部向上；相机位置或 ROI 改变后必须重新标定。
+ */
+static bool search_near_mid(void)
+{
+    // -1 表示参考图该行被裁切，没有可靠半宽；不猜测、不向图像边框夹紧。
     if(IMG_W != 160 || IMG_H != 97)
     {
         return false; // 不将该标定表直接用于其他尺寸或裁剪方式。
