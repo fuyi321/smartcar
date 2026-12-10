@@ -74,6 +74,7 @@ static void variable_init(void)
 }
 
 static void search_curve_mid(void); // 弯道优化模块
+static bool search_scurve_straight_mid(void); // 普通连续弯道（S 弯）直穿走廊直线拟合
 static bool search_near_exit(int far_cutoff);
 static bool search_near_mid(void);  // 单边缺失时，按直道参考半宽补偿
 static bool search_crossroad_mid(void); // 十字路口补线模块
@@ -107,6 +108,10 @@ static int turning_center_unfiltered, turning_center_filter_input;
 static int far_branch_cutoff;
 static int prefit_edge_count;
 static ImagePoint prefit_edge_l[IMG_H], prefit_edge_r[IMG_H];
+static bool scurve_straight_applied;
+static float scurve_line_y0;
+static float scurve_line_slope;
+static float scurve_margin_ratio;
 #endif
 
 static bool reject_target_repair(TargetGate reason)
@@ -1372,16 +1377,33 @@ void Search()
     image_obstacle_ahead = image_obstacle_path ||
         (!image_special_path && !zebra_detected && search_obstacle_approach());
     if(!special_path && far_cutoff < mid_point_num) mid_point_num = far_cutoff;
-    // 已确认靶环时，近端的宽度恢复交给环区修复；远场仍使用独立截断。
-    const bool near_exit = !image_special_path && !target_repair_applied && !zebra_detected &&
-                           search_near_exit(far_cutoff);
-    search_near_valid = near_exit;
-    branch_path_rebuilt = !near_exit && !special_path && !target_detected && search_branch_mid();
+    // 普通连续弯道（S 弯）直穿走廊优先于近端单边出口裁切，避免宽近场贴边把可直穿 S 弯截断；
+    // 仍严格排除障碍、十字、靶环、斑马线及中近段横臂截断。
+    bool scurve_straight = false;
 #ifdef IMAGE_RING_DIAGNOSTICS
+    scurve_straight_applied = false;
+    scurve_line_y0 = -1.0f;
+    scurve_line_slope = 0.0f;
+    scurve_margin_ratio = 0.0f;
+#endif
+    if(!image_special_path && !target_repair_applied && !zebra_detected &&
+       outer_repairs == 0 && far_cutoff >= 80)
+    {
+        scurve_straight = search_scurve_straight_mid();
+    }
+    // 已确认靶环时，近端的宽度恢复交给环区修复；远场仍使用独立截断。
+    const bool near_exit = !scurve_straight && !image_special_path && !target_repair_applied &&
+                           !zebra_detected && search_near_exit(far_cutoff);
+    search_near_valid = near_exit;
+    branch_path_rebuilt = !scurve_straight && !near_exit && !special_path &&
+                          !target_detected && search_branch_mid();
+#ifdef IMAGE_RING_DIAGNOSTICS
+    if(scurve_straight) scurve_straight_applied = true;
     path_fit_source = obstacle_path ? "obstacle" : crossroad_path ? "crossroad" :
+                      scurve_straight ? "scurve_straight" :
                       near_exit ? "near_exit" : branch_path_rebuilt ? "branch" : "row_mid";
 #endif
-    if(!near_exit && !special_path && !branch_path_rebuilt)
+    if(!scurve_straight && !near_exit && !special_path && !branch_path_rebuilt)
     {
         // 整段修复已经建立连续的双边通道，直接使用其逐行中点。
         if(outer_repairs == 0) search_near_valid = search_near_mid();
@@ -1404,9 +1426,9 @@ void Search()
 #endif
         }
     }
-    finish_target_near_path(!near_exit && !special_path && !zebra_detected && !branch_path_rebuilt && far_cutoff == IMG_H);
+    finish_target_near_path(!scurve_straight && !near_exit && !special_path && !zebra_detected && !branch_path_rebuilt && far_cutoff == IMG_H);
     image_use_lane_geometry = !special_path && !branch_path_rebuilt &&
-        far_cutoff == IMG_H && !target_detected && !target_repair_applied &&
+        (scurve_straight || far_cutoff == IMG_H) && !target_detected && !target_repair_applied &&
         !target_path_reused && !zebra_detected;
     if(!special_path && !branch_path_rebuilt) find_target_approach();
     else target_preview_last_row = target_preview_last_col = -1;
@@ -2837,6 +2859,356 @@ static void search_save_mid(const SearchPoint *points, int point_num)
         mid_points[mid_point_num].y = y;
         mid_point_num++;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 普通连续弯道（S 弯）直穿走廊可调参数（补充实拍连续弯道图后可按实测微调）
+// ---------------------------------------------------------------------------
+static const int SCURVE_MARGIN_PCT = 22;           // 每侧最小安全余量占当前行赛道宽度的百分比
+static const int SCURVE_MARGIN_MIN_PX = 4;         // 每侧最小安全余量像素下限
+static const int SCURVE_MIN_SPAN_ROWS = 46;        // 触发直穿所需的最少连续有效行数（覆盖近中远预瞄区）
+static const int SCURVE_MIN_TRACK_WIDTH = 14;      // 单行参与直穿走廊的最小赛道宽度
+static const int SCURVE_BOTTOM_CLIP_ROWS = 38;     // 允许底部因宽近场透视贴边的最大行号（仍要求其上方至少 30 行双边完整）
+static const float SCURVE_MIN_EDGE_CURVE_PX = 3.5f;// 左右两条边沿各自相对首尾弦的最小弯曲偏离（排除单侧障碍）
+static const float SCURVE_MIN_SLOPE_SWING = 0.25f; // 拐点两侧所需的最小斜率反向变化量
+static const float SCURVE_MIN_DEV_PX = 2.0f;       // 原始中线在直穿直线两侧的最小偏离像素
+static const float SCURVE_MIN_TOTAL_SWING = 5.0f;  // 原始中线相对直穿直线的峰谷总摆幅下限
+static const float SCURVE_MAX_LINE_SLOPE = 0.85f;  // 允许直穿直线的最大斜率 |dy/dx|
+
+// 检查 [0, fit_end] 内在给定单侧相对安全余量比例下是否存在贯通直线 y(r) = y0 + k * r。
+// 对任意斜率 k，截距可行区间长度 U(k) - L(k) 关于 k 为凹函数，可用黄金分割搜索求全局最优。
+static bool scurve_corridor_feasible(int fit_end, float margin_ratio,
+                                     float &best_y0, float &best_k)
+{
+    auto eval_slope = [&](float k, float &out_y0) -> float {
+        float low = -1e9f;
+        float high = 1e9f;
+        for(int r = 0; r <= fit_end; r++)
+        {
+            const float w = (float)(edge_r[r].y - edge_l[r].y);
+            const float m = MAX((float)SCURVE_MARGIN_MIN_PX, w * margin_ratio);
+            const float lo = (float)edge_l[r].y + m - k * (float)r;
+            const float hi = (float)edge_r[r].y - m - k * (float)r;
+            if(lo > low) low = lo;
+            if(hi < high) high = hi;
+        }
+        out_y0 = 0.5f * (low + high);
+        return high - low;
+    };
+
+    const float phi = 0.6180339887f;
+    float a = -SCURVE_MAX_LINE_SLOPE;
+    float b = SCURVE_MAX_LINE_SLOPE;
+    float c = b - phi * (b - a);
+    float d = a + phi * (b - a);
+    float y0_c = 0.0f, y0_d = 0.0f;
+    float fc = eval_slope(c, y0_c);
+    float fd = eval_slope(d, y0_d);
+    for(int iter = 0; iter < 24; iter++)
+    {
+        if(fc >= fd)
+        {
+            b = d;
+            d = c;
+            fd = fc;
+            y0_d = y0_c;
+            c = b - phi * (b - a);
+            fc = eval_slope(c, y0_c);
+        }
+        else
+        {
+            a = c;
+            c = d;
+            fc = fd;
+            y0_c = y0_d;
+            d = a + phi * (b - a);
+            fd = eval_slope(d, y0_d);
+        }
+    }
+    const float k_mid = 0.5f * (a + b);
+    float y0_mid = 0.0f;
+    const float f_mid = eval_slope(k_mid, y0_mid);
+    float f_best = f_mid;
+    best_k = k_mid;
+    best_y0 = y0_mid;
+    if(fc > f_best)
+    {
+        f_best = fc;
+        best_k = c;
+        best_y0 = y0_c;
+    }
+    if(fd > f_best)
+    {
+        f_best = fd;
+        best_k = d;
+        best_y0 = y0_d;
+    }
+    return f_best >= 0.0f;
+}
+
+// 检验平滑中线在 [first_unclipped, fit_end] 内是否存在连续反向弯曲（斜率拐点），
+// 以区分连续弯道（S 弯）与直道或单向弯道（直道和单弯的斜率无显著反向）。
+static bool scurve_has_inflection(const float *sm_mid, int first_unclipped, int fit_end)
+{
+    const int win = 6;
+    const int min_sep = 6;
+    const int start = first_unclipped + win;
+    const int stop = fit_end - win;
+    if(stop - start < 2 * min_sep)
+    {
+        return false;
+    }
+    static float slopes[IMG_H];
+    for(int r = start; r <= stop; r++)
+    {
+        slopes[r] = (sm_mid[r + win] - sm_mid[r - win]) / (float)(2 * win);
+    }
+    for(int p = start + min_sep; p <= stop - min_sep; p++)
+    {
+        float min_before = slopes[start], max_before = slopes[start];
+        for(int r = start + 1; r <= p - min_sep; r++)
+        {
+            if(slopes[r] < min_before) min_before = slopes[r];
+            if(slopes[r] > max_before) max_before = slopes[r];
+        }
+        float min_after = slopes[p + min_sep], max_after = slopes[p + min_sep];
+        for(int r = p + min_sep + 1; r <= stop; r++)
+        {
+            if(slopes[r] < min_after) min_after = slopes[r];
+            if(slopes[r] > max_after) max_after = slopes[r];
+        }
+        const bool peak = (slopes[p] - min_before >= SCURVE_MIN_SLOPE_SWING) &&
+                          (slopes[p] - min_after >= SCURVE_MIN_SLOPE_SWING);
+        const bool valley = (max_before - slopes[p] >= SCURVE_MIN_SLOPE_SWING) &&
+                            (max_after - slopes[p] >= SCURVE_MIN_SLOPE_SWING);
+        if(peak || valley)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief 普通连续弯道（S 弯）直穿走廊直线拟合（方案 A）。
+ * @note 仅在普通双边赛道上识别出连续反向弯曲（S 弯）且收缩安全余量后存在贯通直线时触发；
+ *       在满足安全余量的前提下最大化透视归一化边距，逐像素校验原始白区连通后输出直线中线，
+ *       不满足条件时保持原有中线与边界不变，交回原单边/弯道模块处理。
+ */
+static bool search_scurve_straight_mid(void)
+{
+    const int row_num = MIN(MAX_MID_POINT_NUM, MIN(IMG_H, MIN(edge_num_l, edge_num_r)));
+    if(row_num < SCURVE_MIN_SPAN_ROWS)
+    {
+        return false;
+    }
+
+    int span_end = -1;
+    int first_unclipped = -1;
+    int stop_reason = 0; // 1=远端透视收窄, 2=突然外扩, 3=中远段贴边
+    for(int r = 0; r < row_num; r++)
+    {
+        if(edge_l[r].x != r || edge_r[r].x != r) break;
+        const int l = edge_l[r].y;
+        const int ri = edge_r[r].y;
+        const int w = ri - l;
+        if(w < SCURVE_MIN_TRACK_WIDTH) { stop_reason = 1; break; }
+        if(r >= 3)
+        {
+            const int prev_w = edge_r[r - 3].y - edge_l[r - 3].y;
+            if(w - prev_w > MAX(24, prev_w * 2 / 3)) { stop_reason = 2; break; }
+        }
+        const bool clipped = (l <= 0 || ri >= IMG_W - 1);
+        if(clipped)
+        {
+            if(r > SCURVE_BOTTOM_CLIP_ROWS || first_unclipped >= 0) { stop_reason = 3; break; }
+        }
+        else if(first_unclipped < 0)
+        {
+            first_unclipped = r;
+        }
+        span_end = r;
+    }
+
+    if(span_end < SCURVE_MIN_SPAN_ROWS - 1 || first_unclipped < 0 ||
+       span_end - first_unclipped < 30)
+    {
+        return false;
+    }
+
+    static float smooth_l[IMG_H];
+    static float smooth_r[IMG_H];
+    static float raw_mid[IMG_H];
+    static float sm_mid[IMG_H];
+    for(int r = 0; r <= span_end; r++)
+    {
+        const int prev = MAX(0, r - 1);
+        const int next = MIN(span_end, r + 1);
+        const int sl = search_median(edge_l[prev].y, edge_l[r].y, edge_l[next].y);
+        const int sr = search_median(edge_r[prev].y, edge_r[r].y, edge_r[next].y);
+        smooth_l[r] = (float)sl;
+        smooth_r[r] = (float)sr;
+        raw_mid[r] = 0.5f * (float)(sl + sr);
+    }
+    for(int r = first_unclipped; r <= span_end; r++)
+    {
+        float sum = 0.0f;
+        float weight_sum = 0.0f;
+        for(int d = -2; d <= 2; d++)
+        {
+            const int idx = r + d;
+            if(idx < first_unclipped || idx > span_end) continue;
+            const float wt = (float)(3 - abs(d));
+            sum += wt * raw_mid[idx];
+            weight_sum += wt;
+        }
+        sm_mid[r] = sum / weight_sum;
+    }
+
+    const int fit_end = span_end;
+    const float min_ratio = (float)SCURVE_MARGIN_PCT / 100.0f;
+
+    // 宽度平滑校验 + 双边同步弯曲校验：
+    // 真实连续弯道左右两条边沿均会弯曲；单侧障碍则对侧边沿平直且伴随局部骤窄。
+    const float w0 = (float)(edge_r[first_unclipped].y - edge_l[first_unclipped].y);
+    const float w1 = (float)(edge_r[fit_end].y - edge_l[fit_end].y);
+    const float span_len = (float)(fit_end - first_unclipped);
+    float max_dev_l = 0.0f;
+    float max_dev_r = 0.0f;
+    for(int r = first_unclipped; r <= fit_end; r++)
+    {
+        const int w = edge_r[r].y - edge_l[r].y;
+        const float t = (float)(r - first_unclipped) / span_len;
+        const float expected_w = w0 + t * (w1 - w0);
+        if(expected_w - (float)w > MAX(10.0f, expected_w * 0.25f) ||
+           (float)w - expected_w > MAX(28.0f, expected_w * 0.65f))
+        {
+            return false;
+        }
+        const float chord_l = smooth_l[first_unclipped] + t * (smooth_l[fit_end] - smooth_l[first_unclipped]);
+        const float chord_r = smooth_r[first_unclipped] + t * (smooth_r[fit_end] - smooth_r[first_unclipped]);
+        const float dl = fabsf(smooth_l[r] - chord_l);
+        const float dr = fabsf(smooth_r[r] - chord_r);
+        if(dl > max_dev_l) max_dev_l = dl;
+        if(dr > max_dev_r) max_dev_r = dr;
+    }
+    if(max_dev_l < SCURVE_MIN_EDGE_CURVE_PX || max_dev_r < SCURVE_MIN_EDGE_CURVE_PX)
+    {
+        return false;
+    }
+
+    // 确认存在连续反向弯曲，避免对直道或单弯触发。
+    if(!scurve_has_inflection(sm_mid, first_unclipped, fit_end))
+    {
+        return false;
+    }
+
+    float best_y0 = 0.0f;
+    float best_k = 0.0f;
+    if(!scurve_corridor_feasible(fit_end, min_ratio, best_y0, best_k))
+    {
+        return false;
+    }
+
+    // 在安全走廊内最大化相对赛道宽度的最小边距，使直线按透视自然居中。
+    float lo_ratio = min_ratio;
+    float hi_ratio = 0.49f;
+    float best_ratio = min_ratio;
+    for(int iter = 0; iter < 10; iter++)
+    {
+        const float mid_ratio = 0.5f * (lo_ratio + hi_ratio);
+        float cand_y0 = 0.0f, cand_k = 0.0f;
+        if(scurve_corridor_feasible(fit_end, mid_ratio, cand_y0, cand_k))
+        {
+            lo_ratio = mid_ratio;
+            best_ratio = mid_ratio;
+            best_y0 = cand_y0;
+            best_k = cand_k;
+        }
+        else
+        {
+            hi_ratio = mid_ratio;
+        }
+    }
+
+    // 确认原始中线在直穿直线两侧均存在有效摆动（双侧偏离），避免直道抖动或单弯误触。
+    float max_pos = 0.0f;
+    float min_neg = 0.0f;
+    for(int r = first_unclipped; r <= fit_end; r++)
+    {
+        const float dev = sm_mid[r] - (best_y0 + best_k * (float)r);
+        if(dev > max_pos) max_pos = dev;
+        if(dev < min_neg) min_neg = dev;
+    }
+    if(max_pos < SCURVE_MIN_DEV_PX || min_neg > -SCURVE_MIN_DEV_PX ||
+       max_pos - min_neg < SCURVE_MIN_TOTAL_SWING)
+    {
+        return false;
+    }
+
+    // 逐行栅格化并校验：严格位于收缩后的安全通道内，且整条直线连通于原始白区。
+    static ImagePoint candidate_mid[MAX_MID_POINT_NUM];
+    for(int r = 0; r <= fit_end; r++)
+    {
+        const int col = (int)floorf(best_y0 + best_k * (float)r + 0.5f);
+        const int w = edge_r[r].y - edge_l[r].y;
+        const int min_margin = MAX(SCURVE_MARGIN_MIN_PX, (w * SCURVE_MARGIN_PCT) / 100);
+        if(col < 0 || col >= IMG_W ||
+           col < edge_l[r].y + min_margin || col > edge_r[r].y - min_margin ||
+           IMG[r][col] <= binary_threshold)
+        {
+            return false;
+        }
+        if(r > 0)
+        {
+            const int prev_col = candidate_mid[r - 1].y;
+            const int steps = MAX(2, 3 * MAX(1, abs(col - prev_col)));
+            for(int step = 1; step <= steps; step++)
+            {
+                const float t = (float)step / (float)steps;
+                const int px = (int)floorf((float)(r - 1) + t + 0.5f);
+                const int py = (int)floorf((float)prev_col + t * (float)(col - prev_col) + 0.5f);
+                if(px < 0 || px >= IMG_H || py < 0 || py >= IMG_W ||
+                   IMG[px][py] <= binary_threshold)
+                {
+                    return false;
+                }
+            }
+        }
+        candidate_mid[r].x = (int16_t)r;
+        candidate_mid[r].y = (int16_t)col;
+    }
+
+    // 若因非远端收窄原因在中远段提前截断，向前延伸 8 行校验：避免直线末端直指即将出现的急弯黑墙。
+    // 当已覆盖到远端地平线收窄处（stop_reason == 1 且 fit_end >= 78）时，地平线窄缝不作为阻挡。
+    if(!(stop_reason == 1 && fit_end >= 78))
+    {
+        const int lookahead_end = MIN(row_num - 1, fit_end + 8);
+        for(int r = fit_end + 1; r <= lookahead_end; r++)
+        {
+            const int col = (int)floorf(best_y0 + best_k * (float)r + 0.5f);
+            if(col < 0 || col >= IMG_W ||
+               col < edge_l[r].y || col > edge_r[r].y ||
+               IMG[r][col] <= binary_threshold)
+            {
+                return false;
+            }
+        }
+    }
+
+    for(int r = 0; r <= fit_end; r++)
+    {
+        mid_points[r] = candidate_mid[r];
+    }
+    mid_point_num = fit_end + 1;
+#ifdef IMAGE_RING_DIAGNOSTICS
+    scurve_line_y0 = best_y0;
+    scurve_line_slope = best_k;
+    scurve_margin_ratio = best_ratio;
+#else
+    (void)best_ratio;
+#endif
+    return true;
 }
 
 /**
